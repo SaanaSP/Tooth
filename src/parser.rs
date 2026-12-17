@@ -5,7 +5,7 @@ use crate::token::{Span, Token, TokenKind};
 
 pub(crate) const KEYWORDS: &[&str] = &[
     "module", "fn", "let", "if", "elif", "else", "for", "in", "return", "break", "continue",
-    "infix", "and", "or", "not", "true", "false", "while", "class", "raise", "import", "instance",
+    "infix", "and", "or", "not", "true", "false", "while", "class", "raise", "import",
 ];
 
 /// Compound assignment operators. Each must come out of the lexer as one token.
@@ -89,7 +89,6 @@ pub struct Class {
     pub init_scope: Frame,
     pub frozen: Vec<String>,
     pub members: Vec<Member>,
-    pub instance: bool
 }
 
 #[derive(Debug)]
@@ -107,7 +106,6 @@ pub(crate) struct ClassInfo {
     /// The members that hold a value.
     fields: HashSet<String>,
     frozen: HashSet<String>,
-    instance: bool
 }
 
 /// What a file needs to know about the rest of the project.
@@ -131,7 +129,6 @@ struct ClassContext {
     base: usize,
     /// `frames.len()` while directly inside `init`.
     init_depth: Option<usize>,
-    instance_name: Option<String>
 }
 
 #[derive(Debug)]
@@ -442,14 +439,6 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        if let Some(class) = &self.class {
-            if class.init_depth.is_some() && class.instance_name.as_deref() == Some(name) {
-                return Err(ParseError {
-                    span,
-                    message: format!("`{name}` doesn't exist yet in `init`; use `self`"),
-                });
-            }
-        }
         if let Some((module, attr)) = self.imported.get(name) {
             // Level 0 means no parameter is shadowing the import.
             if self.find(name).is_some_and(|(level, _)| level == 0) {
@@ -462,18 +451,14 @@ impl<'a> Parser<'a> {
     }
 
     /// After `class`: the header, then `init`, `fn`, `get`, `set` and `freeze`.
-    fn class_decl(&mut self, instance: bool) -> Result<Stmt, ParseError> {
+    fn class_decl(&mut self) -> Result<Stmt, ParseError> {
         if self.in_fn {
-            let what = if instance { "instances" } else { "classes" };
-            return Err(self.error(&format!("{what} go at the top level")));
+            return Err(self.error("classes go at the top level"));
         }
         let span = self.peek().span;
         let fail = |message: String| ParseError { span, message };
         let name = self.name()?;
         self.declare(&name, span)?;
-        if instance && self.at("(") {
-            return Err(self.error("an instance takes no constructor arguments"));
-        }
         let mut params: Vec<(String, bool)> = Vec::new();
         if self.eat("(") {
             while !self.eat(")") {
@@ -575,10 +560,6 @@ impl<'a> Parser<'a> {
             .and_then(|k| self.classes.get(k))
             .cloned()
             .unwrap_or_default();
-        if info.instance {
-            return Err(fail("you can't extend an instance".to_string()));
-        }
-        info.instance = instance;
         let mut stored = info.fields.clone();
         stored.extend(params.iter().filter(|(_, l)| *l).map(|(p, _)| p.clone()));
         info.fields = stored.iter().chain(&setters).cloned().collect();
@@ -590,7 +571,6 @@ impl<'a> Parser<'a> {
             params.iter().filter(|(_, l)| !*l).map(|(p, _)| p.clone()).collect();
         self.class = Some(ClassContext {
             info,
-            instance_name: instance.then(|| name.clone()),
             ctor_only: ctor_only.clone(),
             params: all,
             base: self.scopes.len(),
@@ -679,7 +659,6 @@ impl<'a> Parser<'a> {
         });
         Ok(Stmt::Class(Box::new(Class {
             name,
-            instance,
             parent,
             super_args,
             params,
@@ -742,10 +721,7 @@ impl<'a> Parser<'a> {
             return self.let_stmt();
         }
         if self.eat("class") {
-            return self.class_decl(false);
-        }
-        if self.eat("instance") {
-            return self.class_decl(true);
+            return self.class_decl();
         }
         if self.eat("import") {
             return self.import();
@@ -1726,9 +1702,5 @@ fn emit_class(class: &Class, depth: usize, out: &mut String) {
     }
     if out.len() == start {
         out.push_str(&format!("{inner}pass\n"));
-    }
-    if class.instance {
-        blank_lines(out, 2);
-        out.push_str(&format!("{pad}{0} = {0}()\n", class.name));
     }
 }
