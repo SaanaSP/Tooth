@@ -35,8 +35,38 @@ fn fail(file: &SourceFile, message: impl std::fmt::Display) -> String {
     format!("{}: {message}", file.path.display())
 }
 
-fn located(file: &SourceFile, e: ParseError) -> String {
+/*fn located(file: &SourceFile, e: ParseError) -> String {
     fail(file, format!("{} (at {:?})", e.message, e.span))
+}*/
+
+fn located(file: &SourceFile, e: ParseError) -> String {
+    let text = file.text.as_str();
+    let start = (e.span.start as usize).min(text.len());
+    let end = (e.span.end as usize).clamp(start, text.len());
+
+    // Find the line containing `start`.
+    let line_start = text[..start].rfind('\n').map_or(0, |i| i + 1);
+    let line_end = text[start..].find('\n').map_or(text.len(), |i| start + i);
+    let line = text[line_start..line_end].trim_end_matches('\r');
+
+    let line_no = text[..line_start].matches('\n').count() + 1;
+    let before = &text[line_start..start];
+    let col = before.chars().count() + 1; // 1-based, counted in chars
+
+    // Pad with spaces, but keep tabs so the carets line up with the source line.
+    let pad: String = before.chars().map(|c| if c == '\t' { '\t' } else { ' ' }).collect();
+
+    // Underline the token, clamped to this line, and always at least one caret
+    // (covers empty spans and errors at EOF).
+    let width = text[start..end.min(line_end)].chars().count().max(1);
+    let marks = "^".repeat(width);
+
+    let gutter = " ".repeat(line_no.to_string().len());
+    format!(
+        "{}:{line_no}:{col}: {}\n{gutter} |\n{line_no} | {line}\n{gutter} | {pad}{marks}",
+        file.path.display(),
+        e.message,
+    )
 }
 
 fn check_name(name: &str, path: &Path) -> Result<(), String> {
@@ -125,7 +155,7 @@ fn scan(src: &str, tokens: &[Token]) -> Result<(Option<String>, Vec<Item>), Stri
 }
 
 /// `entry:` from build.yaml, as (module, function).
-fn entry_point(root: &Path) -> Result<(String, String), String> {
+fn entry_point(root: &Path) -> Result<Option<(String, String)>, String> {
     let mut entry = "main.main".to_string();
     if let Ok(yaml) = fs::read_to_string(root.join("build.yaml")) {
         for line in yaml.lines() {
@@ -135,9 +165,12 @@ fn entry_point(root: &Path) -> Result<(String, String), String> {
             }
         }
     }
+    if entry == "none" {
+        return Ok(None);
+    }
     match entry.rsplit_once('.') {
-        Some((module, function)) => Ok((module.to_string(), function.to_string())),
-        None => Err(format!("build.yaml: `entry: {entry}` should look like `module.function`")),
+        Some((module, function)) => Ok(Some((module.to_string(), function.to_string()))),
+        None => Err(format!("build.yaml: `entry: {entry}` should be `module.function` or `none`")),
     }
 }
 
@@ -199,6 +232,35 @@ fn sort_constants(mut waiting: Vec<(String, Vec<String>, Stmt)>) -> Result<Vec<S
     Ok(sorted)
 }
 
+struct Global {
+    name: String,
+    uses: Vec<String>,
+    simple: bool,
+    stmt: Stmt,
+}
+
+/// Split into sorted constants, and everything else in written order.
+fn split_lets(lets: Vec<Global>) -> Result<(Vec<Stmt>, Vec<Stmt>), String> {
+    let mut late: HashSet<String> =
+        lets.iter().filter(|l| !l.simple).map(|l| l.name.clone()).collect();
+    // Anything that uses a late `let` is late too.
+    loop {
+        let before = late.len();
+        for l in &lets {
+            if l.uses.iter().any(|u| late.contains(u)) {
+                late.insert(l.name.clone());
+            }
+        }
+        if late.len() == before {
+            break;
+        }
+    }
+    let (computed, constants): (Vec<_>, Vec<_>) =
+        lets.into_iter().partition(|l| late.contains(&l.name));
+    let constants = constants.into_iter().map(|l| (l.name, l.uses, l.stmt)).collect();
+    Ok((sort_constants(constants)?, computed.into_iter().map(|l| l.stmt).collect()))
+}
+
 /// Compile `root/src` into `root/output`. Nothing is written if anything fails.
 pub fn build(root: &Path) -> Result<(), String> {
     let src_dir = root.join("src");
@@ -248,9 +310,11 @@ pub fn build(root: &Path) -> Result<(), String> {
         }
     }
 
-    let (entry_module, entry_fn) = entry_point(root)?;
-    if !project.modules.get(&entry_module).is_some_and(|m| m.contains_key(&entry_fn)) {
-        return Err(format!("entry point `{entry_module}.{entry_fn}` doesn't exist"));
+    let entry = entry_point(root)?;
+    if let Some((module, function)) = &entry {
+        if !project.modules.get(module).is_some_and(|m| m.contains_key(function)) {
+            return Err(format!("entry point `{module}.{function}` doesn't exist"));
+        }
     }
 
     // One parser per file, so each file only sees its own imports.
@@ -323,7 +387,7 @@ pub fn build(root: &Path) -> Result<(), String> {
         class_stmts.entry(&file.module).or_default().push(stmt);
     }
 
-    let mut constants: HashMap<&str, Vec<(String, Vec<String>, Stmt)>> = HashMap::new();
+    let mut lets: HashMap<&str, Vec<Global>> = HashMap::new();
     let mut functions: HashMap<&str, Vec<Stmt>> = HashMap::new();
     let constant_names: HashSet<(&str, &str)> = files
         .iter()
@@ -342,16 +406,16 @@ pub fn build(root: &Path) -> Result<(), String> {
                     let modules = parser.plain.iter().cloned()
                         .chain(parser.imported.values().map(|(m, _)| m.clone()))
                         .collect();
+                    let Stmt::Let { value, .. } = &stmt else {
+                        return Err(fail(file, format!("`{}` can't use `if` at the top level", item.name)));
+                    };
                     let mut uses = Vec::new();
-                    let valid = matches!(&stmt, Stmt::Let { value, .. } if constant(value, &names, &modules, &mut uses));
-                    if !valid {
-                        return Err(fail(file, format!("`{}` must be a constant: no calls, blocks or `if`", item.name)));
-                    }
-                    constants.entry(&file.module).or_default().push((item.name.clone(), uses, stmt));
+                    let simple = constant(value, &names, &modules, &mut uses);
+                    lets.entry(&file.module).or_default().push(Global { name: item.name.clone(), uses, simple, stmt });
                 }
                 "fn" | "infix" => {
                     let stmt = parse(parser, file, item)?;
-                    if file.module == entry_module && item.name == entry_fn {
+                    if entry.as_ref().is_some_and(|(m, f)| *m == file.module && *f == item.name) {
                         if matches!(&stmt, Stmt::Fn { params, .. } if !params.is_empty()) {
                             return Err(fail(file, "the entry function can't take parameters"));
                         }
@@ -362,8 +426,13 @@ pub fn build(root: &Path) -> Result<(), String> {
             }
         }
     }
-    if !functions.get(entry_module.as_str()).is_some_and(|fs| fs.iter().any(|s| matches!(s, Stmt::Fn { name, .. } if *name == entry_fn))) {
-        return Err(format!("entry point `{entry_module}.{entry_fn}` isn't a function"));
+    if let Some((module, function)) = &entry {
+        let found = functions.get(module.as_str()).is_some_and(|fs| {
+            fs.iter().any(|s| matches!(s, Stmt::Fn { name, .. } if name == function))
+        });
+        if !found {
+            return Err(format!("entry point `{module}.{function}` isn't a function"));
+        }
     }
 
     // Assemble every output file before writing any.
@@ -374,9 +443,11 @@ pub fn build(root: &Path) -> Result<(), String> {
         if let Some(lines) = imports.remove(module) {
             body.push(Stmt::Import(lines));
         }
-        body.extend(sort_constants(constants.remove(module).unwrap_or_default())?);
+        let (constants, computed) = split_lets(lets.remove(module).unwrap_or_default())?;
+        body.extend(constants);
         body.extend(class_stmts.remove(module).unwrap_or_default());
         body.extend(functions.remove(module).unwrap_or_default());
+        body.extend(computed);
         let code = emit_module(&Module { name: Some(module.to_string()), body });
         let path = out_dir.join(format!("{}.py", module.replace('.', "/")));
         outputs.insert(path, format!("{HEADER}{code}"));
@@ -385,10 +456,12 @@ pub fn build(root: &Path) -> Result<(), String> {
         outputs.insert(out_dir.join(package.replace('.', "/")).join("__init__.py"), HEADER.to_string());
     }
     // `python output` runs this.
-    outputs.insert(
-        out_dir.join("__main__.py"),
-        format!("{HEADER}from {entry_module} import {entry_fn} as _entry\n\n_entry()\n"),
-    );
+    if let Some((module, function)) = &entry {
+        outputs.insert(
+            out_dir.join("__main__.py"),
+            format!("{HEADER}from {module} import {function} as _entry\n\n_entry()\n"),
+        );
+    }
 
     remove_stale(&out_dir, &outputs);
     for (path, code) in outputs {
