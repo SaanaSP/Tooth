@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 // Adjust this path to wherever your lexer lives.
 use crate::token::{Span, Token, TokenKind};
@@ -49,6 +49,8 @@ pub enum Expr {
     Index { base: Box<Expr>, index: Box<Expr> },
     /// `base.name`
     Member { base: Box<Expr>, name: String },
+    /// `base.name`, where an extension function visible here is called `name`.
+    Extension { base: Box<Expr>, name: String },
     /// A trailing block: `f x` plus an indented body, or `f x: expr`.
     Block(Box<Block>),
     /// A field's storage, `vars(self)["x"]`, which skips `set` and `freeze`.
@@ -115,6 +117,8 @@ pub(crate) struct Project {
     pub(crate) modules: HashMap<String, HashMap<String, Option<u8>>>,
     /// Folders inside `src`.
     pub(crate) packages: HashSet<String>,
+    /// Module path to the extension method names it defines.
+    pub(crate) extensions: HashMap<String, HashSet<String>>,
     /// The folder of the file being parsed, and its module.
     pub(crate) dir: Vec<String>,
     pub(crate) module: String,
@@ -173,6 +177,8 @@ pub enum Stmt {
     /// The Python lines for one `import`.
     Import(Vec<String>),
     Class(Box<Class>),
+    /// `fn type.method`. `func` is a `Stmt::Fn` whose first parameter is `self`.
+    Extension { target: Expr, method: String, func: Box<Stmt> },
 }
 
 #[derive(Debug)]
@@ -180,6 +186,8 @@ pub struct Module {
     /// From the `module` line, for combining files later.
     pub name: Option<String>,
     pub body: Vec<Stmt>,
+    /// Extension names this module can use, imported from `__extensions`.
+    pub extensions: BTreeSet<String>,
 }
 
 #[derive(Debug)]
@@ -222,6 +230,8 @@ pub struct Parser<'a> {
     pub(crate) project: Project,
     /// Top-level names of this module (all files) that haven't been parsed yet.
     predeclared: HashSet<String>,
+    /// Extension names from this module and the modules this file imports.
+    pub(crate) extensions: HashSet<String>,
 }
 
 fn binding_power(op: &str) -> Option<u8> {
@@ -259,6 +269,7 @@ impl<'a> Parser<'a> {
             paths: HashMap::new(),
             project: Project::default(),
             predeclared: HashSet::new(),
+            extensions: HashSet::new(),
         }
     }
 
@@ -357,6 +368,11 @@ impl<'a> Parser<'a> {
 
     /// After parsing `target` and seeing `=` or a compound operator.
     fn assign(&mut self, target: Expr, span: Span, full: bool) -> Result<Stmt, ParseError> {
+        // `a.name = v` is a plain field, even if an extension is called `name`.
+        let target = match target {
+            Expr::Extension { base, name } => Expr::Member { base, name },
+            other => other,
+        };
         let target = self.field_target(target, span)?;
         match &target {
             Expr::Name(name) => {
@@ -680,6 +696,9 @@ impl<'a> Parser<'a> {
     /// Make every top-level name of this module visible, from all its files.
     pub(crate) fn predeclare(&mut self) {
         let names = self.project.modules[&self.project.module].clone();
+        if let Some(methods) = self.project.extensions.get(&self.project.module) {
+            self.extensions.extend(methods.iter().cloned());
+        }
         for (name, infix) in names {
             if let Some(bp) = infix {
                 self.infix.insert(name.clone(), bp);
@@ -703,6 +722,9 @@ impl<'a> Parser<'a> {
     /// A full statement, including its line ending.
     fn statement(&mut self) -> Result<Stmt, ParseError> {
         if self.eat("fn") {
+            if self.dot_at(1) {
+                return self.extension();
+            }
             return self.function(None);
         }
         if self.eat("infix") {
@@ -727,6 +749,31 @@ impl<'a> Parser<'a> {
             return self.import();
         }
         self.simple_statement(true)
+    }
+
+    /// Is the token `offset` places ahead a `.`?
+    fn dot_at(&self, offset: usize) -> bool {
+        self.tokens.get(self.pos + offset).is_some_and(|t| t.text(self.src) == ".")
+    }
+
+    /// After `fn`: `type.method(params) -> ret`, then the body.
+    fn extension(&mut self) -> Result<Stmt, ParseError> {
+        let span = self.peek().span;
+        let ty = self.type_name()?;
+        self.expect(".")?;
+        let method = self.name()?;
+        let target = self.resolve(&ty, span)?;
+        let mut params = if self.eat("(") { self.params()? } else { Vec::new() };
+        if params.iter().any(|p| p.name == "self") {
+            return Err(ParseError { span, message: "`self` is added for you".to_string() });
+        }
+        params.insert(0, Param { name: "self".to_string(), ty: Some(ty.clone()) });
+        let ret = if self.eat("->") { Some(self.type_name()?) } else { None };
+        let names = params.iter().map(|p| p.name.clone()).collect();
+        let (body, scope) = self.body_scope(names, Frame::default())?;
+        let name = format!("_on_{ty}_{method}");
+        let func = Box::new(Stmt::Fn { name, params, ret, scope, body });
+        Ok(Stmt::Extension { target, method, func })
     }
 
     /// After `import`: `a`, `a.b.c` or `..a.b`, then an optional `as name`.
@@ -784,6 +831,9 @@ impl<'a> Parser<'a> {
             let Some(names) = self.project.modules.get(target) else {
                 return Err(fail(format!("there's no module `{target}`")));
             };
+            if let Some(methods) = self.project.extensions.get(target) {
+                self.extensions.extend(methods.iter().cloned());
+            }
             if !is_module {
                 let Some(infix) = names.get(&last) else {
                     return Err(fail(format!("`{head}` has no `{last}`")));
@@ -904,7 +954,7 @@ impl<'a> Parser<'a> {
 
     /// Is `head` followed by parameters, a `:`, or an indented block?
     fn block_follows(&self, head: &Expr) -> bool {
-        if !matches!(head, Expr::Name(_) | Expr::Member { .. } | Expr::Call { .. }) {
+        if !matches!(head, Expr::Name(_) | Expr::Member { .. } | Expr::Call { .. } | Expr::Extension { .. }) {
             return false;
         }
         match self.peek().kind {
@@ -1169,7 +1219,12 @@ impl<'a> Parser<'a> {
                     return Ok(body);
                 }
                 TokenKind::Eof => return Ok(body),
-                _ => body.push(self.statement()?),
+                _ => {
+                    if self.at("fn") && self.dot_at(2) {
+                        return Err(self.error("extension functions go at the top level"));
+                    }
+                    body.push(self.statement()?);
+                }
             }
         }
     }
@@ -1227,7 +1282,12 @@ impl<'a> Parser<'a> {
             }
             if self.eat(".") {
                 let name = self.name()?;
-                lhs = Expr::Member { base: Box::new(lhs), name };
+                let base = Box::new(lhs);
+                lhs = if self.extensions.contains(&name) {
+                    Expr::Extension { base, name }
+                } else {
+                    Expr::Member { base, name }
+                };
                 continue;
             }
             let op = self.peek().text(self.src);
@@ -1365,6 +1425,7 @@ pub fn emit(expr: &Expr, min: u8) -> String {
             (format!("range({}, {stop})", emit(start, RANGE)), ATOM)
         }
         Expr::Member { base, name } => (format!("{}.{name}", emit(base, ATOM)), ATOM),
+        Expr::Extension { base, name } => (format!("_ext_{name}({})", emit(base, RANGE)), ATOM),
         Expr::List(items) => {
             let items: Vec<String> = items.iter().map(|i| emit(i, RANGE)).collect();
             (format!("[{}]", items.join(", ")), ATOM)
@@ -1415,6 +1476,7 @@ fn emit_blocks(expr: &Expr, depth: usize, out: &mut String) {
             walk(index);
         }
         Expr::Member { base, .. } => walk(base),
+        Expr::Extension { base, .. } => walk(base),
         Expr::Block(block) => {
             let mut params = block.params.clone();
             // `*, i=i` stores the current value, and callers can't override it
@@ -1476,15 +1538,28 @@ enum Sink<'a> {
 /// Turn a parsed file into Python source.
 pub fn emit_module(module: &Module) -> String {
     let mut out = String::new();
+    if !module.extensions.is_empty() {
+        let names: Vec<String> = module.extensions.iter().map(|n| format!("_ext_{n}")).collect();
+        out.push_str(&format!("from __extensions import {}\n", names.join(", ")));
+    }
     // PEP 8: two blank lines around top-level functions.
     let mut prev_was_fn = false;
     for stmt in &module.body {
-        let is_fn = matches!(stmt, Stmt::Fn { .. } | Stmt::Class(_));
+        let is_fn = matches!(stmt, Stmt::Fn { .. } | Stmt::Class(_) | Stmt::Extension { .. });
         if is_fn || prev_was_fn {
             blank_lines(&mut out, 2);
         }
         emit_stmt(stmt, 0, &mut out, Sink::Discard);
         prev_was_fn = is_fn;
+    }
+    out
+}
+
+/// The shared dispatchers. A type without the extension uses its own attribute.
+pub fn emit_extensions(names: &BTreeSet<&str>) -> String {
+    let mut out = "from functools import singledispatch\n".to_string();
+    for name in names {
+        out.push_str(&format!("\n\n@singledispatch\ndef _ext_{name}(self):\n    return self.{name}\n"));
     }
     out
 }
@@ -1610,6 +1685,15 @@ fn emit_stmt(stmt: &Stmt, depth: usize, out: &mut String, sink: Sink) {
             }
         }
         Stmt::Class(class) => emit_class(class, depth, out),
+        Stmt::Extension { target, method, func } => {
+            emit_stmt(func, depth, out, Sink::Discard);
+            if let Stmt::Fn { name, .. } = &**func {
+                let target = emit(target, RANGE);
+                out.push_str(&format!(
+                    "{pad}_ext_{method}.register({target}, lambda self: {name}.__get__(self))\n"
+                ));
+            }
+        }
     }
     // A statement with no value in last position (a `for`, a `let`, ...) means
     // the value is None. Return handles that on its own; assignment doesn't.

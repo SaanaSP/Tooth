@@ -5,7 +5,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::lexer::Lexer; // adjust to wherever your lexer lives
-use crate::parser::{emit_module, Expr, Module, ParseError, Parser, Project, Stmt, KEYWORDS};
+use crate::parser::{
+    emit_extensions, emit_module, Expr, Module, ParseError, Parser, Project, Stmt, KEYWORDS,
+};
 use crate::token::{Token, TokenKind};
 
 /// Change this to your language's file extension.
@@ -115,7 +117,7 @@ fn scan(src: &str, tokens: &[Token]) -> Result<(Option<String>, Vec<Item>), Stri
     let mut items = Vec::new();
     for (n, &start) in starts.iter().enumerate() {
         let end = starts.get(n + 1).copied().unwrap_or(tokens.len() - 1);
-        let keyword = word(start).to_string();
+        let mut keyword = word(start).to_string();
         let mut name = word(start + 1).to_string();
         let (mut parent, mut infix) = (None, None);
         match keyword.as_str() {
@@ -128,6 +130,10 @@ fn scan(src: &str, tokens: &[Token]) -> Result<(Option<String>, Vec<Item>), Stri
                 }
                 module = Some(name);
                 continue;
+            }
+            "fn" if word(start + 2) == "." => {
+                keyword = "extension".to_string();
+                name = format!("{name}.{}", word(start + 3));
             }
             "import" | "fn" | "let" => {}
             "infix" => {
@@ -303,7 +309,18 @@ pub fn build(root: &Path) -> Result<(), String> {
             return Err(fail(file, format!("module `{}` has the same name as a folder", file.module)));
         }
         let names = project.modules.entry(file.module.clone()).or_default();
-        for item in file.items.iter().filter(|i| i.keyword != "import") {
+        for item in &file.items {
+            if item.keyword == "import" {
+                continue;
+            }
+            // An extension declares no name, only a method on a type.
+            if item.keyword == "extension" {
+                if let Some((_, method)) = item.name.split_once('.') {
+                    let methods = project.extensions.entry(file.module.clone()).or_default();
+                    methods.insert(method.to_string());
+                }
+                continue;
+            }
             if names.insert(item.name.clone(), item.infix).is_some() {
                 return Err(fail(file, format!("`{}` is already declared in module `{}`", item.name, file.module)));
             }
@@ -393,6 +410,7 @@ pub fn build(root: &Path) -> Result<(), String> {
         .iter()
         .flat_map(|f| f.items.iter().filter(|i| i.keyword == "let").map(|i| (f.module.as_str(), i.name.as_str())))
         .collect();
+    let mut extended = HashSet::new();
     for (file, parser) in files.iter().zip(&mut parsers) {
         for item in &file.items {
             match item.keyword.as_str() {
@@ -412,6 +430,21 @@ pub fn build(root: &Path) -> Result<(), String> {
                     let mut uses = Vec::new();
                     let simple = constant(value, &names, &modules, &mut uses);
                     lets.entry(&file.module).or_default().push(Global { name: item.name.clone(), uses, simple, stmt });
+                }
+                "extension" => {
+                    let stmt = parse(parser, file, item)?;
+                    // Two definitions for one type would silently replace each other.
+                    let (ty, method) = item.name.split_once('.').expect("scan joins them");
+                    let local = project.modules[&file.module].contains_key(ty);
+                    let owner = if local || parser.paths.contains_key(ty) {
+                        parser.full_name(ty)
+                    } else {
+                        ty.to_string()
+                    };
+                    if !extended.insert(format!("{owner}.{method}")) {
+                        return Err(fail(file, format!("`{}` is already defined", item.name)));
+                    }
+                    functions.entry(&file.module).or_default().push(stmt);
                 }
                 "fn" | "infix" => {
                     let stmt = parse(parser, file, item)?;
@@ -448,12 +481,24 @@ pub fn build(root: &Path) -> Result<(), String> {
         body.extend(class_stmts.remove(module).unwrap_or_default());
         body.extend(functions.remove(module).unwrap_or_default());
         body.extend(computed);
-        let code = emit_module(&Module { name: Some(module.to_string()), body });
+        let extensions = files
+            .iter()
+            .zip(&parsers)
+            .filter(|(file, _)| file.module == module)
+            .flat_map(|(_, parser)| parser.extensions.iter().cloned())
+            .collect();
+        let code = emit_module(&Module { name: Some(module.to_string()), body, extensions });
         let path = out_dir.join(format!("{}.py", module.replace('.', "/")));
         outputs.insert(path, format!("{HEADER}{code}"));
     }
     for package in &project.packages {
         outputs.insert(out_dir.join(package.replace('.', "/")).join("__init__.py"), HEADER.to_string());
+    }
+    let methods: BTreeSet<&str> =
+        project.extensions.values().flatten().map(String::as_str).collect();
+    if !methods.is_empty() {
+        let code = emit_extensions(&methods);
+        outputs.insert(out_dir.join("__extensions.py"), format!("{HEADER}{code}"));
     }
     // `python output` runs this.
     if let Some((module, function)) = &entry {
