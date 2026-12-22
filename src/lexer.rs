@@ -19,7 +19,8 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    /// Returns the next token. Once the input is exhausted, keeps returning `Eof`.
+    ///Very self explanatory.
+    ///Otherwise keeps returning Eof
     pub fn next_token(&mut self) -> Token {
         if self.pending_dedents > 0 {
             self.pending_dedents -= 1;

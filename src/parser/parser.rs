@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
-
-// Adjust this path to wherever your lexer lives.
+use crate::parser::expr::Expr;
+use crate::parser::Stmt;
 use crate::token::{Span, Token, TokenKind};
 
 pub(crate) const KEYWORDS: &[&str] = &[
@@ -8,18 +8,16 @@ pub(crate) const KEYWORDS: &[&str] = &[
     "infix", "and", "or", "not", "true", "false", "while", "class", "raise", "import",
 ];
 
-/// Compound assignment operators. Each must come out of the lexer as one token.
 const COMPOUND: &[&str] = &["+=", "-=", "*=", "/=", "%="];
 
-/// Return types that mean "no value". A function declared with one of these
-/// doesn't get `return` put in front of its last expression.
-/// Edit this list to match your language's None-like annotations.
-const UNIT_TYPES: &[&str] = &["None"];
+//None-type annotations
+const UNIT_TYPES: &[&str] = &["None", "null", "void"];
 
 // Binding powers: a higher number binds tighter.
 // RANGE is the loosest, so `1..n + 1` means `1..(n + 1)`.
 // `or`, `and`, `not` and comparisons follow Python's order, so the Python we
 // emit needs no extra parentheses. The gaps leave room for more levels later.
+// ↑ What the boss said
 const RANGE: u8 = 10;
 const OR: u8 = 20;
 const AND: u8 = 30;
@@ -31,33 +29,9 @@ const UNARY: u8 = 80;
 const POWER: u8 = 85;
 const ATOM: u8 = 90;
 
-#[derive(Debug)]
-pub enum Expr {
-    /// Int, float or string, kept as source text.
-    Literal(String),
-    Name(String),
-    Bool(bool),
-    /// Prefix `-` or `not`.
-    Unary { op: String, operand: Box<Expr> },
-    Binary { op: String, lhs: Box<Expr>, rhs: Box<Expr> },
-    /// `a..b` (exclusive) or `a..=b` (inclusive).
-    Range { start: Box<Expr>, end: Box<Expr>, inclusive: bool },
-    Call { callee: Box<Expr>, args: Vec<Expr> },
-    /// `[a, b, c]`
-    List(Vec<Expr>),
-    /// `base[index]`. When the index is a range, this is a slice.
-    Index { base: Box<Expr>, index: Box<Expr> },
-    /// `base.name`
-    Member { base: Box<Expr>, name: String },
-    /// `base.name`, where an extension function visible here is called `name`.
-    Extension { base: Box<Expr>, name: String },
-    /// A trailing block: `f x` plus an indented body, or `f x: expr`.
-    Block(Box<Block>),
-    /// A field's storage, `vars(self)["x"]`, which skips `set` and `freeze`.
-    Slot(String),
-}
 
-/// An anonymous function. Python gets it as a `def` just above the statement.
+
+//Lambda block
 #[derive(Debug)]
 pub struct Block {
     /// The generated Python name, such as `_block1`.
@@ -149,37 +123,7 @@ pub struct IfChain {
     pub otherwise: Option<Vec<Stmt>>,
 }
 
-#[derive(Debug)]
-pub enum Stmt {
-    /// `globals` and `nonlocals` are outer names the body assigns to; Python
-    /// needs them declared, or the assignment would make a new local instead.
-    Fn {
-        name: String,
-        params: Vec<Param>,
-        ret: Option<String>,
-        scope: Frame,
-        body: Vec<Stmt>,
-    },
-    Let { name: String, value: Expr },
-    /// `target = expr`, or `target += expr` and friends; `op` is the operator
-    /// text. The target is a name that's already declared, or an index like `xs[0]`.
-    Assign { target: Expr, op: String, value: Expr },
-    /// `let name = if ...`: each branch's last expression is the value.
-    LetIf { name: String, chain: IfChain },
-    If(IfChain),
-    For { var: String, iter: Expr, body: Vec<Stmt> },
-    While { cond: Expr, body: Vec<Stmt> },
-    Return(Option<Expr>),
-    Break,
-    Continue,
-    Expr(Expr),
-    Raise(Expr),
-    /// The Python lines for one `import`.
-    Import(Vec<String>),
-    Class(Box<Class>),
-    /// `fn type.method`. `func` is a `Stmt::Fn` whose first parameter is `self`.
-    Extension { target: Expr, method: String, func: Box<Stmt> },
-}
+
 
 #[derive(Debug)]
 pub struct Module {
@@ -200,12 +144,17 @@ pub struct Parser<'a> {
     src: &'a str,
     tokens: Vec<Token>,
     pos: usize,
-    /// How many `for` and `while` loops we're inside (within the current function).
+
+    //Loop depth, for break/continue
     loops: usize,
-    /// Whether we're inside a function body.
+
+    //🙃
     in_fn: bool,
-    /// Infix functions declared so far, with their binding powers.
+
+    //All infix funcs, u8 is binding power
     infix: HashMap<String, u8>,
+    //Add pre and post
+
     /// Names declared by `let`, parameters and loop variables: one set for the
     /// module and one per function. Blocks inside a function share its set, so a
     /// `let` in an `if` or `for` is still there afterwards.
@@ -275,6 +224,7 @@ impl<'a> Parser<'a> {
 
     /// The current token, without consuming it.
     fn peek(&self) -> Token {
+        //Clamps to last token, so keeps returning Eof rather than crashing
         self.tokens[self.pos.min(self.tokens.len() - 1)]
     }
 

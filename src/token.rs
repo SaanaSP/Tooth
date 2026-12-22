@@ -19,11 +19,12 @@ impl Span {
     }
 
     //intersect
-    pub fn merge(self, other: Span) -> Span {
-        Span::new(self.start.min(other.start), self.end.max(other.end))
+    pub fn merge(self, other: Self) -> Self {
+        Self::new(self.start.min(other.start), self.end.max(other.end))
     }
 
-    pub fn text(self, src: &str) -> &str { &src[self.start as usize..self.end as usize]
+    pub fn text(self, src: &str) -> &str {
+        &src[self.start as usize..self.end as usize]
     }
 }
 
@@ -54,7 +55,7 @@ pub enum TokenKind {
     Indent,
     Dedent,
     Operator,
-    //add in bespoke tokens maybe
+
     Unknown,
     Eof,
 }
