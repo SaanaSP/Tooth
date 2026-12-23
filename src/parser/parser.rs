@@ -1,11 +1,13 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use crate::parser::expr::Expr;
 use crate::parser::Stmt;
+use crate::parser::stmt::{Except, TryChain};
 use crate::token::{Span, Token, TokenKind};
 
 pub(crate) const KEYWORDS: &[&str] = &[
     "module", "fn", "let", "if", "elif", "else", "for", "in", "return", "break", "continue",
-    "infix", "and", "or", "not", "true", "false", "while", "class", "raise", "import",
+    "infix", "and", "or", "not", "true", "false", "while", "class", "raise", "import", "instance",
+    "try", "except", "finally",
 ];
 
 const COMPOUND: &[&str] = &["+=", "-=", "*=", "/=", "%="];
@@ -57,6 +59,8 @@ pub struct Frame {
 #[derive(Debug)]
 pub struct Class {
     pub name: String,
+    /// Declared with `instance`: the name is bound to the one object.
+    pub singleton: bool,
     pub parent: Option<String>,
     pub super_args: Option<Vec<Expr>>,
     /// Constructor arguments; `true` for the `let` ones, which become fields.
@@ -77,6 +81,8 @@ pub enum Member {
 /// What subclasses need to know about a class.
 #[derive(Clone, Default)]
 pub(crate) struct ClassInfo {
+    /// An `instance` can't be inherited from.
+    singleton: bool,
     /// Names that mean `self.name` inside the class.
     members: HashSet<String>,
     /// The members that hold a value.
@@ -416,16 +422,19 @@ impl<'a> Parser<'a> {
         Ok(Expr::Name(name.to_string()))
     }
 
-    /// After `class`: the header, then `init`, `fn`, `get`, `set` and `freeze`.
-    fn class_decl(&mut self) -> Result<Stmt, ParseError> {
+    /// After `class` or `instance`: the header, then `init`, `fn`, `get`, `set` and `freeze`.
+    fn class_decl(&mut self, singleton: bool) -> Result<Stmt, ParseError> {
         if self.in_fn {
-            return Err(self.error("classes go at the top level"));
+            return Err(self.error("classes and instances go at the top level"));
         }
         let span = self.peek().span;
         let fail = |message: String| ParseError { span, message };
         let name = self.name()?;
         self.declare(&name, span)?;
         let mut params: Vec<(String, bool)> = Vec::new();
+        if singleton && self.at("(") {
+            return Err(self.error("an `instance` takes no constructor arguments"));
+        }
         if self.eat("(") {
             while !self.eat(")") {
                 let is_let = self.eat("let");
@@ -526,6 +535,10 @@ impl<'a> Parser<'a> {
             .and_then(|k| self.classes.get(k))
             .cloned()
             .unwrap_or_default();
+        if info.singleton {
+            return Err(fail("you can't inherit from an `instance`".to_string()));
+        }
+        info.singleton = singleton;
         let mut stored = info.fields.clone();
         stored.extend(params.iter().filter(|(_, l)| *l).map(|(p, _)| p.clone()));
         info.fields = stored.iter().chain(&setters).cloned().collect();
@@ -599,7 +612,7 @@ impl<'a> Parser<'a> {
                     let (body, scope) = self.body_scope(HashSet::from([param.clone()]), frame)?;
                     let ends_in_value = matches!(
                         body.last(),
-                        Some(Stmt::Expr(_) | Stmt::If(IfChain { otherwise: Some(_), .. }))
+                        Some(Stmt::Expr(_) | Stmt::Try(_) | Stmt::If(IfChain { otherwise: Some(_), .. }))
                     );
                     if !ends_in_value {
                         return Err(self.error("a `set` block must end with the value to store"));
@@ -625,6 +638,7 @@ impl<'a> Parser<'a> {
         });
         Ok(Stmt::Class(Box::new(Class {
             name,
+            singleton,
             parent,
             super_args,
             params,
@@ -683,6 +697,9 @@ impl<'a> Parser<'a> {
         if self.eat("if") {
             return Ok(Stmt::If(self.if_chain()?));
         }
+        if self.eat("try") {
+            return Ok(Stmt::Try(self.try_chain()?));
+        }
         if self.eat("for") {
             return self.for_loop();
         }
@@ -693,7 +710,10 @@ impl<'a> Parser<'a> {
             return self.let_stmt();
         }
         if self.eat("class") {
-            return self.class_decl();
+            return self.class_decl(false);
+        }
+        if self.eat("instance") {
+            return self.class_decl(true);
         }
         if self.eat("import") {
             return self.import();
@@ -1051,6 +1071,11 @@ impl<'a> Parser<'a> {
             let name = self.finish_let(name, field);
             return Ok(Stmt::LetIf { name, chain });
         }
+        if self.eat("try") {
+            let chain = self.try_chain()?;
+            let name = self.finish_let(name, field);
+            return Ok(Stmt::LetTry { name, chain });
+        }
         let value = self.value(true)?;
         let name = self.finish_let(name, field);
         Ok(Stmt::Let { name, value })
@@ -1107,6 +1132,60 @@ impl<'a> Parser<'a> {
         let body = self.branch_body()?;
         after.extend(self.scope_mut().iter().cloned());
         Ok(body)
+    }
+
+    /// After `try`: the body, any `except`s, then an optional `finally`.
+    fn try_chain(&mut self) -> Result<TryChain, ParseError> {
+        // Scoped like `if`: the body and each `except` are alternatives.
+        let before = self.scope_mut().clone();
+        let mut after = before.clone();
+        let body = self.scoped_branch(&before, &mut after)?;
+        let mut handlers: Vec<Except> = Vec::new();
+        loop {
+            self.skip_newlines();
+            if !self.at("except") {
+                break;
+            }
+            if handlers.last().is_some_and(|h| h.kinds.is_empty()) {
+                return Err(self.error("a bare `except` must be the last one"));
+            }
+            self.pos += 1;
+            *self.scope_mut() = before.clone();
+            let bare = self.at(":") || self.peek().kind == TokenKind::Newline;
+            let kinds = if bare {
+                Vec::new()
+            } else if self.eat("(") {
+                self.args()?
+            } else {
+                vec![self.expr()?]
+            };
+            let mut name = None;
+            if !kinds.is_empty() && self.eat("as") {
+                let span = self.peek().span;
+                let new = self.name()?;
+                // Python deletes this name after the block, so it can't reuse one.
+                if self.find(&new).is_some() {
+                    return Err(ParseError { span, message: format!("`{new}` is already declared") });
+                }
+                self.declare(&new, span)?;
+                // Treated like a loop variable, so trailing blocks capture it.
+                self.loop_locals.last_mut().expect("there is always a module scope").insert(new.clone());
+                name = Some(new);
+            }
+            let body = self.branch_body()?;
+            if let Some(name) = &name {
+                self.scope_mut().remove(name);
+                self.loop_locals.last_mut().expect("there is always a module scope").remove(name);
+            }
+            after.extend(self.scope_mut().iter().cloned());
+            handlers.push(Except { kinds, name, body });
+        }
+        *self.scope_mut() = after;
+        let finally = if self.eat("finally") { Some(self.branch_body()?) } else { None };
+        if handlers.is_empty() && finally.is_none() {
+            return Err(self.error("`try` needs an `except` or a `finally`"));
+        }
+        Ok(TryChain { body, handlers, finally })
     }
 
     /// A loop body. Leaving the outermost loop ends all per-iteration names.
@@ -1572,6 +1651,30 @@ fn emit_chain(chain: &IfChain, depth: usize, out: &mut String, sink: Sink) {
     }
 }
 
+/// A `try` whose body and `except`s send their value to `sink`.
+fn emit_try(chain: &TryChain, depth: usize, out: &mut String, sink: Sink) {
+    let pad = "    ".repeat(depth);
+    out.push_str(&format!("{pad}try:\n"));
+    emit_block(&chain.body, depth + 1, out, sink);
+    for handler in &chain.handlers {
+        let kinds: Vec<String> = handler.kinds.iter().map(|k| emit(k, RANGE)).collect();
+        let mut head = match kinds.as_slice() {
+            [] => "except".to_string(),
+            [one] => format!("except {one}"),
+            many => format!("except ({})", many.join(", ")),
+        };
+        if let Some(name) = &handler.name {
+            head.push_str(&format!(" as {name}"));
+        }
+        out.push_str(&format!("{pad}{head}:\n"));
+        emit_block(&handler.body, depth + 1, out, sink);
+    }
+    if let Some(body) = &chain.finally {
+        out.push_str(&format!("{pad}finally:\n"));
+        emit_block(body, depth + 1, out, Sink::Discard);
+    }
+}
+
 fn emit_stmt(stmt: &Stmt, depth: usize, out: &mut String, sink: Sink) {
     let pad = "    ".repeat(depth);
     match stmt {
@@ -1598,6 +1701,8 @@ fn emit_stmt(stmt: &Stmt, depth: usize, out: &mut String, sink: Sink) {
         }
         // An `if` in last position passes the sink down into its branches.
         Stmt::If(chain) => emit_chain(chain, depth, out, sink),
+        Stmt::Try(chain) => emit_try(chain, depth, out, sink),
+        Stmt::LetTry { name, chain } => emit_try(chain, depth, out, Sink::Assign(name)),
         Stmt::Fn { name, params, ret, scope, body } => {
             let params: Vec<String> = params.iter().map(|p| p.name.clone()).collect();
             let body_sink = match ret {
@@ -1650,7 +1755,7 @@ fn emit_stmt(stmt: &Stmt, depth: usize, out: &mut String, sink: Sink) {
     if let Sink::Assign(name) = sink {
         let has_value = matches!(
             stmt,
-            Stmt::Expr(_) | Stmt::If(_) | Stmt::Return(_) | Stmt::Break | Stmt::Continue | Stmt::Raise(_)
+            Stmt::Expr(_) | Stmt::If(_) | Stmt::Try(_) | Stmt::Return(_) | Stmt::Break | Stmt::Continue | Stmt::Raise(_)
         );
         if !has_value {
             out.push_str(&format!("{pad}{name} = None\n"));
@@ -1736,5 +1841,10 @@ fn emit_class(class: &Class, depth: usize, out: &mut String) {
     }
     if out.len() == start {
         out.push_str(&format!("{inner}pass\n"));
+    }
+    // Eager: create the object right away, replacing the class under its name.
+    if class.singleton {
+        blank_lines(out, 2);
+        out.push_str(&format!("{pad}{0} = {0}()\n", class.name));
     }
 }

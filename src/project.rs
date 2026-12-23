@@ -147,13 +147,13 @@ fn scan(src: &str, tokens: &[Token]) -> Result<(Option<String>, Vec<Item>), Stri
                 let skip = if word(start + 1) == "(" { 3 } else { 0 };
                 name = word(start + skip + 2).to_string();
             }
-            "class" => {
+            "class" | "instance" => {
                 parent = (start + 2..end)
                     .take_while(|&i| tokens[i].kind != TokenKind::Newline)
                     .find(|&i| word(i) == "from" && (i == start + 2 || word(i - 1) == ")"))
                     .map(|i| word(i + 1).to_string());
             }
-            _ => return Err(format!("only imports, constants, functions and classes go at the top level, not `{keyword}`")),
+            _ => return Err(format!("only imports, constants, functions, classes and instances go at the top level, not `{keyword}`")),
         }
         items.push(Item { keyword, name, parent, infix, start, end });
     }
@@ -385,7 +385,7 @@ pub fn build(root: &Path) -> Result<(), String> {
     let mut parents = HashMap::new();
     let mut declared = Vec::new();
     for (f, file) in files.iter().enumerate() {
-        for (i, item) in file.items.iter().enumerate().filter(|(_, x)| x.keyword == "class") {
+        for (i, item) in file.items.iter().enumerate().filter(|(_, x)| matches!(x.keyword.as_str(), "class" | "instance")) {
             let key = format!("{}.{}", file.module, item.name);
             let parent = item.parent.as_ref().map(|p| parsers[f].full_name(p));
             parents.insert(key.clone(), (f, i, parent));
@@ -397,11 +397,19 @@ pub fn build(root: &Path) -> Result<(), String> {
         visit_class(key, &parents, &mut HashSet::new(), &mut class_order)?;
     }
     let mut class_stmts: HashMap<&str, Vec<Stmt>> = HashMap::new();
+    // Instances run code when created, so they're placed with the `let`s below.
+    let mut instance_stmts: HashMap<(usize, usize), Stmt> = HashMap::new();
+    let mut instances: HashSet<String> = HashSet::new();
     for key in &class_order {
         let (f, i, _) = parents[key];
         let file = &files[f];
         let stmt = parse(&mut parsers[f], file, &file.items[i])?;
-        class_stmts.entry(&file.module).or_default().push(stmt);
+        if file.items[i].keyword == "instance" {
+            instances.insert(key.clone());
+            instance_stmts.insert((f, i), stmt);
+        } else {
+            class_stmts.entry(&file.module).or_default().push(stmt);
+        }
     }
 
     let mut lets: HashMap<&str, Vec<Global>> = HashMap::new();
@@ -411,8 +419,8 @@ pub fn build(root: &Path) -> Result<(), String> {
         .flat_map(|f| f.items.iter().filter(|i| i.keyword == "let").map(|i| (f.module.as_str(), i.name.as_str())))
         .collect();
     let mut extended = HashSet::new();
-    for (file, parser) in files.iter().zip(&mut parsers) {
-        for item in &file.items {
+    for (f, (file, parser)) in files.iter().zip(&mut parsers).enumerate() {
+        for (i, item) in file.items.iter().enumerate() {
             match item.keyword.as_str() {
                 "let" => {
                     let stmt = parse(parser, file, item)?;
@@ -425,11 +433,16 @@ pub fn build(root: &Path) -> Result<(), String> {
                         .chain(parser.imported.values().map(|(m, _)| m.clone()))
                         .collect();
                     let Stmt::Let { value, .. } = &stmt else {
-                        return Err(fail(file, format!("`{}` can't use `if` at the top level", item.name)));
+                        return Err(fail(file, format!("`{}` can't use `if` or `try` at the top level", item.name)));
                     };
                     let mut uses = Vec::new();
                     let simple = constant(value, &names, &modules, &mut uses);
                     lets.entry(&file.module).or_default().push(Global { name: item.name.clone(), uses, simple, stmt });
+                }
+                "instance" => {
+                    // Never a constant: it keeps its written order among computed `let`s.
+                    let stmt = instance_stmts.remove(&(f, i)).expect("parsed with the classes");
+                    lets.entry(&file.module).or_default().push(Global { name: item.name.clone(), uses: Vec::new(), simple: false, stmt });
                 }
                 "extension" => {
                     let stmt = parse(parser, file, item)?;
@@ -441,6 +454,9 @@ pub fn build(root: &Path) -> Result<(), String> {
                     } else {
                         ty.to_string()
                     };
+                    if instances.contains(&owner) {
+                        return Err(fail(file, format!("`{ty}` is an `instance`; put `{method}` inside it")));
+                    }
                     if !extended.insert(format!("{owner}.{method}")) {
                         return Err(fail(file, format!("`{}` is already defined", item.name)));
                     }

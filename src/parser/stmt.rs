@@ -1,5 +1,21 @@
 use crate::parser::{Class, Expr, Frame, IfChain, Param};
 
+/// `except`, `except Kind`, `except (A, B)`, each with an optional `as name`.
+#[derive(Debug)]
+pub struct Except {
+    /// Empty for a bare `except`.
+    pub kinds: Vec<Expr>,
+    pub name: Option<String>,
+    pub body: Vec<Stmt>,
+}
+
+#[derive(Debug)]
+pub struct TryChain {
+    pub body: Vec<Stmt>,
+    pub handlers: Vec<Except>,
+    pub finally: Option<Vec<Stmt>>,
+}
+
 #[derive(Debug)]
 pub enum Stmt {
     /// `globals` and `nonlocals` are outer names the body assigns to; Python
@@ -18,6 +34,9 @@ pub enum Stmt {
     /// `let name = if ...`: each branch's last expression is the value.
     LetIf { name: String, chain: IfChain },
     If(IfChain),
+    Try(TryChain),
+    /// `let name = try ...`: the body or the `except` that ran gives the value.
+    LetTry { name: String, chain: TryChain },
     For { var: String, iter: Expr, body: Vec<Stmt> },
     While { cond: Expr, body: Vec<Stmt> },
     Return(Option<Expr>),
