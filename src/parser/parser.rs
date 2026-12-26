@@ -12,24 +12,32 @@ pub(crate) const KEYWORDS: &[&str] = &[
 
 const COMPOUND: &[&str] = &["+=", "-=", "*=", "/=", "%="];
 
+/// Python keywords that aren't ours. Using one as a name would break the output.
+const PYTHON_ONLY: &[&str] = &[
+    "False", "None", "True", "as", "assert", "async", "await", "def", "del", "from",
+    "global", "is", "lambda", "nonlocal", "pass", "with", "yield",
+];
+
 //None-type annotations
-const UNIT_TYPES: &[&str] = &["None", "null", "void"];
+pub(crate) const UNIT_TYPES: &[&str] = &["None", "null", "void"];
 
 // Binding powers: a higher number binds tighter.
-// RANGE is the loosest, so `1..n + 1` means `1..(n + 1)`.
+// PIPE is the loosest, so `1..n |> sum` pipes the whole range.
+// RANGE is next, so `1..n + 1` means `1..(n + 1)`.
 // `or`, `and`, `not` and comparisons follow Python's order, so the Python we
 // emit needs no extra parentheses. The gaps leave room for more levels later.
 // ↑ What the boss said
-const RANGE: u8 = 10;
+const PIPE: u8 = 5;
+pub(crate) const RANGE: u8 = 10;
 const OR: u8 = 20;
 const AND: u8 = 30;
-const NOT: u8 = 40;
-const COMPARE: u8 = 50;
-const SUM: u8 = 60;
+pub(crate) const NOT: u8 = 40;
+pub(crate) const COMPARE: u8 = 50;
+pub(crate) const SUM: u8 = 60;
 const PRODUCT: u8 = 70;
-const UNARY: u8 = 80;
-const POWER: u8 = 85;
-const ATOM: u8 = 90;
+pub(crate) const UNARY: u8 = 80;
+pub(crate) const POWER: u8 = 85;
+pub(crate) const ATOM: u8 = 90;
 
 
 
@@ -64,7 +72,7 @@ pub struct Class {
     pub parent: Option<String>,
     pub super_args: Option<Vec<Expr>>,
     /// Constructor arguments; `true` for the `let` ones, which become fields.
-    pub params: Vec<(String, bool)>,
+    pub params: Vec<(Param, bool)>,
     pub init: Vec<Stmt>,
     pub init_scope: Frame,
     pub frozen: Vec<String>,
@@ -99,6 +107,8 @@ pub(crate) struct Project {
     pub(crate) packages: HashSet<String>,
     /// Module path to the extension method names it defines.
     pub(crate) extensions: HashMap<String, HashSet<String>>,
+    /// Full names of every `instance`: objects, so not usable as types.
+    pub(crate) instances: HashSet<String>,
     /// The folder of the file being parsed, and its module.
     pub(crate) dir: Vec<String>,
     pub(crate) module: String,
@@ -118,8 +128,18 @@ struct ClassContext {
 #[derive(Debug)]
 pub struct Param {
     pub name: String,
-    /// Kept in the tree for later (type checking, annotations); not emitted yet.
-    pub ty: Option<String>,
+    /// Checked with `isinstance` when the function is called.
+    pub ty: Option<TypeRef>,
+    /// Used when the caller leaves the argument out.
+    pub default: Option<Expr>,
+}
+
+#[derive(Debug)]
+pub struct TypeRef {
+    /// As written, for error messages.
+    pub name: String,
+    /// What `isinstance` is given.
+    pub python: String,
 }
 
 /// `if` plus any number of `elif`s, as (condition, body) pairs, then an optional `else`.
@@ -189,7 +209,7 @@ pub struct Parser<'a> {
     pub(crate) extensions: HashSet<String>,
 }
 
-fn binding_power(op: &str) -> Option<u8> {
+pub(crate) fn binding_power(op: &str) -> Option<u8> {
     match op {
         ".." | "..=" => Some(RANGE),
         "or" => Some(OR),
@@ -203,6 +223,10 @@ fn binding_power(op: &str) -> Option<u8> {
 }
 
 impl<'a> Parser<'a> {
+    pub(crate) fn is_python_keyword(name: &str) -> bool {
+        PYTHON_ONLY.contains(&name)
+    }
+
     /// `tokens` must end with an `Eof` token.
     pub fn new(src: &'a str, tokens: Vec<Token>) -> Self {
         Self {
@@ -431,28 +455,34 @@ impl<'a> Parser<'a> {
         let fail = |message: String| ParseError { span, message };
         let name = self.name()?;
         self.declare(&name, span)?;
-        let mut params: Vec<(String, bool)> = Vec::new();
+        let mut params: Vec<(Param, bool)> = Vec::new();
         if singleton && self.at("(") {
             return Err(self.error("an `instance` takes no constructor arguments"));
         }
         if self.eat("(") {
+            let mut defaults = Vec::new();
             while !self.eat(")") {
                 let is_let = self.eat("let");
                 let param = self.name()?;
-                if params.iter().any(|(p, _)| *p == param) {
+                if param == "self" {
+                    return Err(fail("`self` is added for you".to_string()));
+                }
+                if params.iter().any(|(p, _)| p.name == param) {
                     return Err(fail(format!("`{param}` is declared twice")));
                 }
-                if self.eat(":") {
-                    self.type_name()?;
-                }
-                params.push((param, is_let));
+                let ty = if self.eat(":") { Some(self.type_ref()?) } else { None };
+                let earlier = params.iter().map(|(p, _)| p.name.clone()).collect();
+                let default = self.default_value(earlier, &mut defaults)?;
+                params.push((Param { name: param, ty, default }, is_let));
                 if !self.eat(",") {
                     self.expect(")")?;
                     break;
                 }
             }
+            self.check_defaults(params.iter().map(|(p, _)| p), &defaults, span)?;
         }
-        let all: HashSet<String> = params.iter().map(|(p, _)| p.clone()).collect();
+        self.check_shadowing(params.iter().map(|(p, _)| p), span)?;
+        let all: HashSet<String> = params.iter().map(|(p, _)| p.name.clone()).collect();
         let mut parent = None;
         let mut super_args = None;
         if self.eat("from") {
@@ -539,15 +569,22 @@ impl<'a> Parser<'a> {
             return Err(fail("you can't inherit from an `instance`".to_string()));
         }
         info.singleton = singleton;
+        // The parent's methods and getters.
+        let inherited: HashSet<String> = info
+            .members
+            .iter()
+            .filter(|m| !info.fields.contains(*m) && !info.frozen.contains(*m))
+            .cloned()
+            .collect();
         let mut stored = info.fields.clone();
-        stored.extend(params.iter().filter(|(_, l)| *l).map(|(p, _)| p.clone()));
+        stored.extend(params.iter().filter(|(_, l)| *l).map(|(p, _)| p.name.clone()));
         info.fields = stored.iter().chain(&setters).cloned().collect();
         info.members.extend(info.fields.clone());
         info.members.extend(defined.iter().cloned());
         info.members.extend(frozen.iter().cloned());
         info.frozen.extend(frozen.iter().cloned());
         let ctor_only: HashSet<String> =
-            params.iter().filter(|(_, l)| !*l).map(|(p, _)| p.clone()).collect();
+            params.iter().filter(|(_, l)| !*l).map(|(p, _)| p.name.clone()).collect();
         self.class = Some(ClassContext {
             info,
             ctor_only: ctor_only.clone(),
@@ -575,6 +612,13 @@ impl<'a> Parser<'a> {
         stored.extend(info.fields.iter().filter(|f| !setters.contains(*f)).cloned());
         if let Some(g) = getters.iter().find(|g| stored.contains(*g)) {
             return Err(fail(format!("`{g}` is a stored field; `get` is for computed values")));
+        }
+        let mut methods = defined.iter().filter(|d| !getters.contains(*d) && !setters.contains(*d));
+        if let Some(m) = methods.find(|m| stored.contains(*m)) {
+            return Err(fail(format!("`{m}` is both a method and a field")));
+        }
+        if let Some(f) = stored.iter().find(|f| inherited.contains(*f)) {
+            return Err(fail(format!("`{f}` is already a method or `get` in the parent class")));
         }
         if known_parent {
             if let Some(n) = setters.iter().chain(&frozen).find(|n| !stored.contains(*n)) {
@@ -607,6 +651,9 @@ impl<'a> Parser<'a> {
                     let name = self.name()?;
                     self.expect("(")?;
                     let param = self.name()?;
+                    if param == "self" {
+                        return Err(self.error("`self` is added for you"));
+                    }
                     self.expect(")")?;
                     let frame = Frame { no_return: true, ..Frame::default() };
                     let (body, scope) = self.body_scope(HashSet::from([param.clone()]), frame)?;
@@ -683,6 +730,21 @@ impl<'a> Parser<'a> {
         Ok(stmt)
     }
 
+    /// Parse a whole script, where any statement can be at the top level.
+    pub(crate) fn script(&mut self) -> Result<Vec<Stmt>, ParseError> {
+        let mut body = Vec::new();
+        loop {
+            self.skip_newlines();
+            if self.peek().kind == TokenKind::Eof {
+                return Ok(body);
+            }
+            if self.at("module") {
+                return Err(self.error("scripts don't have a `module` line"));
+            }
+            body.push(self.statement()?);
+        }
+    }
+
     /// A full statement, including its line ending.
     fn statement(&mut self) -> Result<Stmt, ParseError> {
         if self.eat("fn") {
@@ -737,7 +799,8 @@ impl<'a> Parser<'a> {
         if params.iter().any(|p| p.name == "self") {
             return Err(ParseError { span, message: "`self` is added for you".to_string() });
         }
-        params.insert(0, Param { name: "self".to_string(), ty: Some(ty.clone()) });
+        // No check on `self`: the dispatcher already picked this by its type.
+        params.insert(0, Param { name: "self".to_string(), ty: None, default: None });
         let ret = if self.eat("->") { Some(self.type_name()?) } else { None };
         let names = params.iter().map(|p| p.name.clone()).collect();
         let (body, scope) = self.body_scope(names, Frame::default())?;
@@ -799,7 +862,11 @@ impl<'a> Parser<'a> {
                 return Err(fail("files in the same module don't import each other".to_string()));
             }
             let Some(names) = self.project.modules.get(target) else {
-                return Err(fail(format!("there's no module `{target}`")));
+                return Err(fail(if self.project.packages.contains(&full) {
+                    format!("`{full}` is a folder; import a module inside it")
+                } else {
+                    format!("there's no module `{}`", if head.is_empty() { &full } else { target })
+                }));
             };
             if let Some(methods) = self.project.extensions.get(target) {
                 self.extensions.extend(methods.iter().cloned());
@@ -902,7 +969,7 @@ impl<'a> Parser<'a> {
         self.finish_line(expr, full)
     }
 
-    /// Attach any trailing block, then follow lines that start with `.`.
+    /// Attach any trailing block, then follow lines that start with `.` or `|>`.
     fn finish_line(&mut self, mut expr: Expr, full: bool) -> Result<Expr, ParseError> {
         if !full {
             self.end_of_line()?;
@@ -915,10 +982,10 @@ impl<'a> Parser<'a> {
                 self.end_of_line()?;
             }
             self.skip_newlines();
-            if !self.at(".") {
+            if !self.at(".") && !self.at("|>") {
                 return Ok(expr);
             }
-            expr = self.continue_expr(expr, RANGE)?;
+            expr = self.continue_expr(expr, PIPE)?;
         }
     }
 
@@ -959,7 +1026,9 @@ impl<'a> Parser<'a> {
         let block = Expr::Block(Box::new(Block { name, params, scope, body }));
         Ok(match head {
             Expr::Call { callee, mut args } => {
-                args.push(block);
+                // Python wants positional arguments before named ones.
+                let at = args.iter().position(|a| matches!(a, Expr::Keyword { .. }));
+                args.insert(at.unwrap_or(args.len()), block);
                 Expr::Call { callee, args }
             }
             other => Expr::Call { callee: Box::new(other), args: vec![block] },
@@ -1010,7 +1079,14 @@ impl<'a> Parser<'a> {
     /// After `fn`: `name`, optional `(params)`, optional `-> type`, then the body.
     /// `infix` is the binding power when this was declared with `infix fn`.
     fn function(&mut self, infix: Option<u8>) -> Result<Stmt, ParseError> {
+        let span = self.peek().span;
         let name = self.name()?;
+        // A nested `fn` is a local name. Top-level ones are predeclared, and
+        // methods are members; neither is parsed with `in_fn` set.
+        let nested = self.in_fn;
+        if nested {
+            self.declare(&name, span)?;
+        }
         let params = if self.eat("(") { self.params()? } else { Vec::new() };
         let ret = if self.eat("->") { Some(self.type_name()?) } else { None };
         if let Some(bp) = infix {
@@ -1023,26 +1099,123 @@ impl<'a> Parser<'a> {
         // The function's own scope starts with its parameters.
         let names = params.iter().map(|p| p.name.clone()).collect();
         let (body, scope) = self.body_scope(names, Frame::default())?;
+        if nested {
+            self.mark_loop_local(&name);
+        }
         Ok(Stmt::Fn { name, params, ret, scope, body })
     }
 
     /// Parameters after the `(`, up to and including the `)`.
     fn params(&mut self) -> Result<Vec<Param>, ParseError> {
+        let start = self.peek().span;
         let mut params = Vec::new();
+        let mut defaults = Vec::new();
         while !self.eat(")") {
             let span = self.peek().span;
             let name = self.name()?;
+            // In a class but not in a body yet: this is a method's parameter list.
+            if name == "self" && self.class.is_some() && !self.in_fn {
+                return Err(ParseError { span, message: "`self` is added for you".to_string() });
+            }
             if params.iter().any(|p: &Param| p.name == name) {
                 return Err(ParseError { span, message: format!("`{name}` is declared twice") });
             }
-            let ty = if self.eat(":") { Some(self.type_name()?) } else { None };
-            params.push(Param { name, ty });
+            let ty = if self.eat(":") { Some(self.type_ref()?) } else { None };
+            let earlier = params.iter().map(|p: &Param| p.name.clone()).collect();
+            let default = self.default_value(earlier, &mut defaults)?;
+            params.push(Param { name, ty, default });
             if !self.eat(",") {
                 self.expect(")")?;
                 break;
             }
         }
+        self.check_defaults(params.iter(), &defaults, start)?;
+        self.check_shadowing(params.iter(), start)?;
         Ok(params)
+    }
+
+    /// An optional `= expr` after a parameter. It runs inside the function, so it
+    /// can see the parameters before it. `ranges` records which tokens it used.
+    fn default_value(
+        &mut self,
+        earlier: HashSet<String>,
+        ranges: &mut Vec<(usize, usize)>,
+    ) -> Result<Option<Expr>, ParseError> {
+        if !self.eat("=") {
+            return Ok(None);
+        }
+        let start = self.pos;
+        self.scopes.push(earlier);
+        self.loop_locals.push(HashSet::new());
+        let value = self.expr();
+        self.scopes.pop();
+        self.loop_locals.pop();
+        ranges.push((start, self.pos));
+        value.map(Some)
+    }
+
+    /// Defaults come last, and can't use their own or a later parameter.
+    /// `ranges` has one entry for each parameter with a default, in order.
+    fn check_defaults<'p>(
+        &self,
+        params: impl Iterator<Item = &'p Param>,
+        ranges: &[(usize, usize)],
+        span: Span,
+    ) -> Result<(), ParseError> {
+        let params: Vec<&Param> = params.collect();
+        let fail = |message: String| Err(ParseError { span, message });
+        let Some(first) = params.iter().position(|p| p.default.is_some()) else { return Ok(()) };
+        if let Some(p) = params[first..].iter().find(|p| p.default.is_none()) {
+            return fail(format!("`{}` needs a default, because it follows one that has one", p.name));
+        }
+        let text = |i: usize| self.tokens[i].text(self.src);
+        for (n, &(start, end)) in ranges.iter().enumerate() {
+            for i in start..end {
+                // Skip `x.name` and `f(name = ...)`, which aren't the parameter.
+                if text(i - 1) == "." || text(i + 1) == "=" {
+                    continue;
+                }
+                if let Some(p) = params[first + n..].iter().find(|p| p.name == text(i)) {
+                    return fail(format!("a default can't use `{}`, which isn't set yet", p.name));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A parameter's type, turned into what `isinstance` needs.
+    fn type_ref(&mut self) -> Result<TypeRef, ParseError> {
+        let span = self.peek().span;
+        let name = self.type_name()?;
+        if self.project.instances.contains(&self.full_name(&name)) {
+            let message = format!("`{name}` is an `instance`, not a type");
+            return Err(ParseError { span, message });
+        }
+        let python = match self.imported.get(&name) {
+            Some((module, attr)) => format!("{module}.{attr}"),
+            None if UNIT_TYPES.contains(&name.as_str()) => "type(None)".to_string(),
+            // An int is fine where a float is wanted.
+            None if name == "float" => "(float, int)".to_string(),
+            None => name.clone(),
+        };
+        Ok(TypeRef { name, python })
+    }
+
+    /// A parameter called `str` would hide the type `str` from its own check.
+    fn check_shadowing<'p>(
+        &self,
+        params: impl Iterator<Item = &'p Param> + Clone,
+        span: Span,
+    ) -> Result<(), ParseError> {
+        for ty in params.clone().filter_map(|p| p.ty.as_ref()) {
+            let mut used = ty.python.split(['(', ')', ',', ' ']).filter_map(|s| s.split('.').next());
+            let clash = used.find(|word| params.clone().any(|p| p.name == *word));
+            if let Some(word) = clash {
+                let message = format!("a parameter called `{word}` hides the type `{}`", ty.name);
+                return Err(ParseError { span, message });
+            }
+        }
+        Ok(())
     }
 
     fn type_name(&mut self) -> Result<String, ParseError> {
@@ -1155,7 +1328,11 @@ impl<'a> Parser<'a> {
             let kinds = if bare {
                 Vec::new()
             } else if self.eat("(") {
-                self.args()?
+                let kinds = self.args()?;
+                if kinds.iter().any(|k| matches!(k, Expr::Keyword { .. })) {
+                    return Err(self.error("`except` takes types, not named arguments"));
+                }
+                kinds
             } else {
                 vec![self.expr()?]
             };
@@ -1236,7 +1413,13 @@ impl<'a> Parser<'a> {
     fn block(&mut self) -> Result<Vec<Stmt>, ParseError> {
         self.skip_newlines();
         if self.peek().kind != TokenKind::Indent {
-            return Err(self.error("expected an indented block"));
+            // Point at the line that needs the block, not at whatever comes next.
+            let header = self.tokens[..self.pos.min(self.tokens.len())]
+                .iter()
+                .rev()
+                .find(|t| !matches!(t.kind, TokenKind::Newline | TokenKind::Indent | TokenKind::Dedent));
+            let span = header.map_or(self.peek().span, |t| t.span);
+            return Err(ParseError { span, message: "expected an indented block".to_string() });
         }
         self.pos += 1;
         let mut body = Vec::new();
@@ -1264,6 +1447,9 @@ impl<'a> Parser<'a> {
         if token.kind != TokenKind::Name || KEYWORDS.contains(&text) {
             return Err(self.error("expected a name"));
         }
+        if PYTHON_ONLY.contains(&text) {
+            return Err(self.error(&format!("`{text}` is reserved by Python")));
+        }
         self.pos += 1;
         Ok(text.to_string())
     }
@@ -1286,7 +1472,7 @@ impl<'a> Parser<'a> {
     }
 
     pub fn expr(&mut self) -> Result<Expr, ParseError> {
-        self.expr_bp(RANGE)
+        self.expr_bp(PIPE)
     }
 
     /// Parse an expression whose operators bind at least as tightly as `min`.
@@ -1317,6 +1503,10 @@ impl<'a> Parser<'a> {
                 } else {
                     Expr::Member { base, name }
                 };
+                continue;
+            }
+            if min <= PIPE && self.eat("|>") {
+                lhs = self.pipe_into(lhs)?;
                 continue;
             }
             let op = self.peek().text(self.src);
@@ -1355,6 +1545,28 @@ impl<'a> Parser<'a> {
             };
         }
         Ok(lhs)
+    }
+
+    /// After `|>`: `x |> f` is `f(x)`, and `x |> f(a)` is `f(x, a)`.
+    fn pipe_into(&mut self, value: Expr) -> Result<Expr, ParseError> {
+        let span = self.peek().span;
+        // `ATOM` allows calls, `.name` and `[i]`, but no operators.
+        let call = match self.expr_bp(ATOM)? {
+            Expr::Call { callee, mut args } => {
+                args.insert(0, value);
+                Expr::Call { callee, args }
+            }
+            callee @ (Expr::Name(_) | Expr::Member { .. } | Expr::Extension { .. } | Expr::Index { .. }) => {
+                Expr::Call { callee: Box::new(callee), args: vec![value] }
+            }
+            _ => return Err(ParseError { span, message: "expected a function after `|>`".to_string() }),
+        };
+        // `x |> f + 1` could be read two ways, so ask for parentheses.
+        let next = self.peek().text(self.src);
+        if binding_power(next).is_some() || self.infix.contains_key(next) {
+            return Err(self.error(&format!("put the pipeline in parentheses to use `{next}` on its result")));
+        }
+        Ok(call)
     }
 
     /// Whatever can start an expression.
@@ -1406,8 +1618,23 @@ impl<'a> Parser<'a> {
     /// Arguments after the `(`, up to and including the `)`.
     fn args(&mut self) -> Result<Vec<Expr>, ParseError> {
         let mut args = Vec::new();
+        let mut keywords = HashSet::new();
         while !self.eat(")") {
-            args.push(self.expr()?);
+            let named = self.peek().kind == TokenKind::Name
+                && self.tokens.get(self.pos + 1).is_some_and(|t| t.text(self.src) == "=");
+            if named {
+                let name = self.name()?;
+                if !keywords.insert(name.clone()) {
+                    return Err(self.error(&format!("`{name}` is given twice")));
+                }
+                self.pos += 1;
+                let value = Box::new(self.expr()?);
+                args.push(Expr::Keyword { name, value });
+            } else if !keywords.is_empty() {
+                return Err(self.error("positional arguments go before named ones"));
+            } else {
+                args.push(self.expr()?);
+            }
             if !self.eat(",") {
                 self.expect(")")?;
                 break;
@@ -1421,430 +1648,7 @@ fn self_member(name: String) -> Expr {
     Expr::Member { base: Box::new(Expr::Name("self".to_string())), name }
 }
 
-fn slot(name: &str) -> String {
+pub(crate) fn slot(name: &str) -> String {
     format!("vars(self)[\"{name}\"]")
 }
 
-/// Turn an expression into Python, adding parentheses only where needed.
-/// Pass `RANGE` (the loosest level) when the expression stands on its own.
-pub fn emit(expr: &Expr, min: u8) -> String {
-    let (code, bp) = match expr {
-        Expr::Literal(text) | Expr::Name(text) => (text.clone(), ATOM),
-        // The `def` is written separately, by `emit_blocks`.
-        Expr::Block(block) => (block.name.clone(), ATOM),
-        Expr::Slot(name) => (slot(name), ATOM),
-        Expr::Bool(value) => ((if *value { "True" } else { "False" }).to_string(), ATOM),
-        Expr::Unary { op, operand } => {
-            // `not` is a word, so it needs a space before its operand; `-` doesn't.
-            let (bp, sep) = if op == "not" { (NOT, " ") } else { (UNARY, "") };
-            (format!("{op}{sep}{}", emit(operand, bp)), bp)
-        }
-        Expr::Binary { op, lhs, rhs } => {
-            let bp = binding_power(op).expect("parser only builds known operators");
-            if bp == POWER {
-                let code = format!("{} ** {}", emit(lhs, bp + 1), emit(rhs, UNARY));
-                return if bp < min { format!("({code})") } else { code };
-            }
-            // Python chains `a < b < c`, so nested comparisons need parentheses.
-            let left = if bp == COMPARE { bp + 1 } else { bp };
-            (format!("{} {op} {}", emit(lhs, left), emit(rhs, bp + 1)), bp)
-        }
-        Expr::Range { start, end, inclusive } => {
-            let stop = exclusive_end(end, *inclusive);
-            (format!("range({}, {stop})", emit(start, RANGE)), ATOM)
-        }
-        Expr::Member { base, name } => (format!("{}.{name}", emit(base, ATOM)), ATOM),
-        Expr::Extension { base, name } => (format!("_ext_{name}({})", emit(base, RANGE)), ATOM),
-        Expr::List(items) => {
-            let items: Vec<String> = items.iter().map(|i| emit(i, RANGE)).collect();
-            (format!("[{}]", items.join(", ")), ATOM)
-        }
-        Expr::Index { base, index } => {
-            // A range inside brackets is a slice: `xs[1..3]` is `xs[1:3]`.
-            let inside = match &**index {
-                Expr::Range { start, end, inclusive } => {
-                    format!("{}:{}", emit(start, RANGE), exclusive_end(end, *inclusive))
-                }
-                other => emit(other, RANGE),
-            };
-            (format!("{}[{inside}]", emit(base, ATOM)), ATOM)
-        }
-        Expr::Call { callee, args } => {
-            let args: Vec<String> = args.iter().map(|a| emit(a, RANGE)).collect();
-            (format!("{}({})", emit(callee, ATOM), args.join(", ")), ATOM)
-        }
-    };
-    if bp < min {
-        format!("({code})")
-    } else {
-        code
-    }
-}
-
-/// Write a `def` for every block inside `expr`, ahead of the statement using it.
-fn emit_blocks(expr: &Expr, depth: usize, out: &mut String) {
-    let mut walk = |e: &Expr| emit_blocks(e, depth, out);
-    match expr {
-        Expr::Literal(_) | Expr::Name(_) | Expr::Bool(_) | Expr::Slot(_) => {}
-        Expr::Unary { operand, .. } => walk(operand),
-        Expr::Binary { lhs, rhs, .. } => {
-            walk(lhs);
-            walk(rhs);
-        }
-        Expr::Range { start, end, .. } => {
-            walk(start);
-            walk(end);
-        }
-        Expr::Call { callee, args } => {
-            walk(callee);
-            args.iter().for_each(walk);
-        }
-        Expr::List(items) => items.iter().for_each(walk),
-        Expr::Index { base, index } => {
-            walk(base);
-            walk(index);
-        }
-        Expr::Member { base, .. } => walk(base),
-        Expr::Extension { base, .. } => walk(base),
-        Expr::Block(block) => {
-            let mut params = block.params.clone();
-            // `*, i=i` stores the current value, and callers can't override it
-            // by passing extra positional arguments.
-            if !block.scope.captures.is_empty() {
-                params.push("*".to_string());
-                params.extend(block.scope.captures.iter().map(|n| format!("{n}={n}")));
-            }
-            emit_def(&block.name, &params, &block.scope, &block.body, Sink::Return, depth, out);
-        }
-    }
-}
-
-fn emit_def(
-    name: &str,
-    params: &[String],
-    scope: &Frame,
-    body: &[Stmt],
-    sink: Sink,
-    depth: usize,
-    out: &mut String,
-) {
-    let pad = "    ".repeat(depth);
-    out.push_str(&format!("{pad}def {name}({}):\n", params.join(", ")));
-    if !scope.globals.is_empty() {
-        out.push_str(&format!("{pad}    global {}\n", scope.globals.join(", ")));
-    }
-    if !scope.nonlocals.is_empty() {
-        out.push_str(&format!("{pad}    nonlocal {}\n", scope.nonlocals.join(", ")));
-    }
-    emit_block(body, depth + 1, out, sink);
-}
-
-/// The end of a range or slice as Python wants it: Python stops *before* the
-/// end, so `..=` needs a `+ 1`. Integer literals are folded (`10` becomes `11`).
-fn exclusive_end(end: &Expr, inclusive: bool) -> String {
-    if !inclusive {
-        return emit(end, RANGE);
-    }
-    if let Expr::Literal(text) = end {
-        if let Some(n) = text.parse::<i64>().ok().and_then(|n| n.checked_add(1)) {
-            return n.to_string();
-        }
-    }
-    format!("{} + 1", emit(end, SUM))
-}
-
-/// Where the value of a body's last expression goes.
-#[derive(Clone, Copy)]
-enum Sink<'a> {
-    /// Nowhere: just run it.
-    Discard,
-    /// Out of the function: `return value`.
-    Return,
-    /// Into a variable: `name = value` (used by `let name = if ...`).
-    Assign(&'a str),
-}
-
-/// Turn a parsed file into Python source.
-pub fn emit_module(module: &Module) -> String {
-    let mut out = String::new();
-    if !module.extensions.is_empty() {
-        let names: Vec<String> = module.extensions.iter().map(|n| format!("_ext_{n}")).collect();
-        out.push_str(&format!("from __extensions import {}\n", names.join(", ")));
-    }
-    // PEP 8: two blank lines around top-level functions.
-    let mut prev_was_fn = false;
-    for stmt in &module.body {
-        let is_fn = matches!(stmt, Stmt::Fn { .. } | Stmt::Class(_) | Stmt::Extension { .. });
-        if is_fn || prev_was_fn {
-            blank_lines(&mut out, 2);
-        }
-        emit_stmt(stmt, 0, &mut out, Sink::Discard);
-        prev_was_fn = is_fn;
-    }
-    out
-}
-
-/// The shared dispatchers. A type without the extension uses its own attribute.
-pub fn emit_extensions(names: &BTreeSet<&str>) -> String {
-    let mut out = "from functools import singledispatch\n".to_string();
-    for name in names {
-        out.push_str(&format!("\n\n@singledispatch\ndef _ext_{name}(self):\n    return self.{name}\n"));
-    }
-    out
-}
-
-/// Make sure `out` ends with at least `n` blank lines (unless it's empty).
-fn blank_lines(out: &mut String, n: usize) {
-    if out.is_empty() {
-        return;
-    }
-    let trailing = out.chars().rev().take_while(|c| *c == '\n').count();
-    for _ in trailing..=n {
-        out.push('\n');
-    }
-}
-
-/// An indented body. Only its last statement can produce a value, and that
-/// value goes to `sink`. Python rejects an empty body, so fall back to `pass`
-/// (or to `name = None` when a value was expected).
-fn emit_block(body: &[Stmt], depth: usize, out: &mut String, sink: Sink) {
-    if body.is_empty() {
-        let pad = "    ".repeat(depth);
-        match sink {
-            Sink::Assign(name) => out.push_str(&format!("{pad}{name} = None\n")),
-            _ => out.push_str(&format!("{pad}pass\n")),
-        }
-        return;
-    }
-    let mut prev_was_fn = false;
-    for (i, stmt) in body.iter().enumerate() {
-        let is_fn = matches!(stmt, Stmt::Fn { .. });
-        // A blank line around a nested function, but never right after its `def`.
-        if i > 0 && (is_fn || prev_was_fn) {
-            blank_lines(out, 1);
-        }
-        let stmt_sink = if i + 1 == body.len() { sink } else { Sink::Discard };
-        emit_stmt(stmt, depth, out, stmt_sink);
-        prev_was_fn = is_fn;
-    }
-}
-
-/// An `if` chain whose branches all send their value to `sink`.
-fn emit_chain(chain: &IfChain, depth: usize, out: &mut String, sink: Sink) {
-    let pad = "    ".repeat(depth);
-    for (i, (cond, body)) in chain.branches.iter().enumerate() {
-        let keyword = if i == 0 { "if" } else { "elif" };
-        out.push_str(&format!("{pad}{keyword} {}:\n", emit(cond, RANGE)));
-        emit_block(body, depth + 1, out, sink);
-    }
-    match (&chain.otherwise, sink) {
-        (Some(body), _) => {
-            out.push_str(&format!("{pad}else:\n"));
-            emit_block(body, depth + 1, out, sink);
-        }
-        // No `else` but a value was expected: without this, the variable
-        // would be undefined (a NameError) when no branch ran.
-        (None, Sink::Assign(name)) => {
-            out.push_str(&format!("{pad}else:\n{pad}    {name} = None\n"));
-        }
-        (None, _) => {}
-    }
-}
-
-/// A `try` whose body and `except`s send their value to `sink`.
-fn emit_try(chain: &TryChain, depth: usize, out: &mut String, sink: Sink) {
-    let pad = "    ".repeat(depth);
-    out.push_str(&format!("{pad}try:\n"));
-    emit_block(&chain.body, depth + 1, out, sink);
-    for handler in &chain.handlers {
-        let kinds: Vec<String> = handler.kinds.iter().map(|k| emit(k, RANGE)).collect();
-        let mut head = match kinds.as_slice() {
-            [] => "except".to_string(),
-            [one] => format!("except {one}"),
-            many => format!("except ({})", many.join(", ")),
-        };
-        if let Some(name) = &handler.name {
-            head.push_str(&format!(" as {name}"));
-        }
-        out.push_str(&format!("{pad}{head}:\n"));
-        emit_block(&handler.body, depth + 1, out, sink);
-    }
-    if let Some(body) = &chain.finally {
-        out.push_str(&format!("{pad}finally:\n"));
-        emit_block(body, depth + 1, out, Sink::Discard);
-    }
-}
-
-fn emit_stmt(stmt: &Stmt, depth: usize, out: &mut String, sink: Sink) {
-    let pad = "    ".repeat(depth);
-    match stmt {
-        Stmt::Expr(expr)
-        | Stmt::Let { value: expr, .. }
-        | Stmt::Return(Some(expr))
-        | Stmt::Raise(expr) => {
-            emit_blocks(expr, depth, out)
-        }
-        Stmt::Assign { target, value, .. } => {
-            emit_blocks(target, depth, out);
-            emit_blocks(value, depth, out);
-        }
-        _ => {}
-    }
-    match stmt {
-        Stmt::Expr(expr) => {
-            let code = emit(expr, RANGE);
-            match sink {
-                Sink::Discard => out.push_str(&format!("{pad}{code}\n")),
-                Sink::Return => out.push_str(&format!("{pad}return {code}\n")),
-                Sink::Assign(name) => out.push_str(&format!("{pad}{name} = {code}\n")),
-            }
-        }
-        // An `if` in last position passes the sink down into its branches.
-        Stmt::If(chain) => emit_chain(chain, depth, out, sink),
-        Stmt::Try(chain) => emit_try(chain, depth, out, sink),
-        Stmt::LetTry { name, chain } => emit_try(chain, depth, out, Sink::Assign(name)),
-        Stmt::Fn { name, params, ret, scope, body } => {
-            let params: Vec<String> = params.iter().map(|p| p.name.clone()).collect();
-            let body_sink = match ret {
-                Some(ty) if UNIT_TYPES.contains(&ty.as_str()) => Sink::Discard,
-                _ => Sink::Return,
-            };
-            emit_def(name, &params, scope, body, body_sink, depth, out);
-        }
-        Stmt::Let { name, value } => {
-            out.push_str(&format!("{pad}{name} = {}\n", emit(value, RANGE)));
-        }
-        Stmt::Assign { target, op, value } => {
-            let (target, value) = (emit(target, RANGE), emit(value, RANGE));
-            out.push_str(&format!("{pad}{target} {op} {value}\n"));
-        }
-        Stmt::While { cond, body } => {
-            out.push_str(&format!("{pad}while {}:\n", emit(cond, RANGE)));
-            emit_block(body, depth + 1, out, Sink::Discard);
-        }
-        Stmt::LetIf { name, chain } => emit_chain(chain, depth, out, Sink::Assign(name)),
-        Stmt::For { var, iter, body } => {
-            out.push_str(&format!("{pad}for {var} in {}:\n", emit(iter, RANGE)));
-            emit_block(body, depth + 1, out, Sink::Discard);
-        }
-        Stmt::Return(None) => out.push_str(&format!("{pad}return\n")),
-        Stmt::Return(Some(expr)) => {
-            out.push_str(&format!("{pad}return {}\n", emit(expr, RANGE)));
-        }
-        Stmt::Break => out.push_str(&format!("{pad}break\n")),
-        Stmt::Continue => out.push_str(&format!("{pad}continue\n")),
-        Stmt::Raise(expr) => out.push_str(&format!("{pad}raise {}\n", emit(expr, RANGE))),
-        Stmt::Import(lines) => {
-            for line in lines {
-                out.push_str(&format!("{pad}{line}\n"));
-            }
-        }
-        Stmt::Class(class) => emit_class(class, depth, out),
-        Stmt::Extension { target, method, func } => {
-            emit_stmt(func, depth, out, Sink::Discard);
-            if let Stmt::Fn { name, .. } = &**func {
-                let target = emit(target, RANGE);
-                out.push_str(&format!(
-                    "{pad}_ext_{method}.register({target}, lambda self: {name}.__get__(self))\n"
-                ));
-            }
-        }
-    }
-    // A statement with no value in last position (a `for`, a `let`, ...) means
-    // the value is None. Return handles that on its own; assignment doesn't.
-    if let Sink::Assign(name) = sink {
-        let has_value = matches!(
-            stmt,
-            Stmt::Expr(_) | Stmt::If(_) | Stmt::Try(_) | Stmt::Return(_) | Stmt::Break | Stmt::Continue | Stmt::Raise(_)
-        );
-        if !has_value {
-            out.push_str(&format!("{pad}{name} = None\n"));
-        }
-    }
-}
-
-fn emit_class(class: &Class, depth: usize, out: &mut String) {
-    let pad = "    ".repeat(depth);
-    let inner = "    ".repeat(depth + 1);
-    let base = class.parent.as_ref().map_or(String::new(), |p| format!("({p})"));
-    out.push_str(&format!("{pad}class {}{base}:\n", class.name));
-    let start = out.len();
-    // Blank lines go between members, not after the `class` line.
-    let gap = |out: &mut String| {
-        if out.len() > start {
-            blank_lines(out, 1);
-        }
-    };
-    if !class.params.is_empty() || !class.init.is_empty() || class.super_args.is_some() {
-        let mut params = vec!["self".to_string()];
-        params.extend(class.params.iter().map(|(p, _)| p.clone()));
-        let mut code = String::new();
-        if class.parent.is_some() {
-            let args: Vec<String> =
-                class.super_args.iter().flatten().map(|a| emit(a, RANGE)).collect();
-            code.push_str(&format!("{inner}    super().__init__({})\n", args.join(", ")));
-        }
-        for (name, is_let) in &class.params {
-            if *is_let {
-                code.push_str(&format!("{inner}    {} = {name}\n", slot(name)));
-            }
-        }
-        out.push_str(&format!("{inner}def __init__({}):\n", params.join(", ")));
-        if !class.init_scope.globals.is_empty() {
-            let names = class.init_scope.globals.join(", ");
-            out.push_str(&format!("{inner}    global {names}\n"));
-        }
-        out.push_str(&code);
-        if !class.init.is_empty() {
-            emit_block(&class.init, depth + 2, out, Sink::Discard);
-        } else if code.is_empty() {
-            out.push_str(&format!("{inner}    pass\n"));
-        }
-    }
-    let getter = |name: &str, out: &mut String| {
-        out.push_str(&format!(
-            "{inner}@property\n{inner}def {name}(self):\n{inner}    return {}\n",
-            slot(name)
-        ));
-    };
-    for name in &class.frozen {
-        gap(out);
-        getter(name, out);
-    }
-    let this = ["self".to_string()];
-    for member in &class.members {
-        gap(out);
-        match member {
-            Member::Method(Stmt::Fn { name, params, ret, scope, body }) => {
-                let mut all = this.to_vec();
-                all.extend(params.iter().map(|p| p.name.clone()));
-                let sink = match ret {
-                    Some(ty) if UNIT_TYPES.contains(&ty.as_str()) => Sink::Discard,
-                    _ => Sink::Return,
-                };
-                emit_def(name, &all, scope, body, sink, depth + 1, out);
-            }
-            Member::Method(_) => unreachable!("a method is always a `fn`"),
-            Member::Get { name, scope, body } => {
-                out.push_str(&format!("{inner}@property\n"));
-                emit_def(name, &this, scope, body, Sink::Return, depth + 1, out);
-            }
-            Member::Set { name, param, scope, body } => {
-                getter(name, out);
-                blank_lines(out, 1);
-                out.push_str(&format!("{inner}@{name}.setter\n"));
-                let all = ["self".to_string(), param.clone()];
-                let target = slot(name);
-                emit_def(name, &all, scope, body, Sink::Assign(&target), depth + 1, out);
-            }
-        }
-    }
-    if out.len() == start {
-        out.push_str(&format!("{inner}pass\n"));
-    }
-    // Eager: create the object right away, replacing the class under its name.
-    if class.singleton {
-        blank_lines(out, 2);
-        out.push_str(&format!("{pad}{0} = {0}()\n", class.name));
-    }
-}

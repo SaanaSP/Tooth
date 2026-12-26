@@ -21,6 +21,9 @@ pub enum Expr {
     //
     Call { callee: Box<Expr>, args: Vec<Expr> },
 
+    /// `name = value` among a call's arguments.
+    Keyword { name: String, value: Box<Expr> },
+
     //add dict/map
     List(Vec<Expr>),
 
