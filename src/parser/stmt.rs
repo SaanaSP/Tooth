@@ -43,6 +43,8 @@ pub enum Stmt {
     Break,
     Continue,
     Expr(Expr),
+    /// `force obj.x = value` on something other than `self`: a call to `_force`.
+    Force(Expr),
     Raise(Expr),
     /// The Python lines for one `import`.
     Import(Vec<String>),

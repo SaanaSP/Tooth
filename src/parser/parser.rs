@@ -76,6 +76,9 @@ pub struct Class {
     pub init: Vec<Stmt>,
     pub init_scope: Frame,
     pub frozen: Vec<String>,
+    /// Fields with a `set` or `frozen`, inherited ones included. They're stored
+    /// as `self._f_x`; every other field is a plain `self.x`.
+    pub backed: HashSet<String>,
     pub members: Vec<Member>,
 }
 
@@ -96,6 +99,8 @@ pub(crate) struct ClassInfo {
     /// The members that hold a value.
     fields: HashSet<String>,
     frozen: HashSet<String>,
+    /// The fields stored as `self._f_x`.
+    backed: HashSet<String>,
 }
 
 /// What a file needs to know about the rest of the project.
@@ -569,6 +574,16 @@ impl<'a> Parser<'a> {
             return Err(fail("you can't inherit from an `instance`".to_string()));
         }
         info.singleton = singleton;
+        // A parent stores a plain field as `self.x`, so a child property would
+        // catch the parent's own writes.
+        if known_parent {
+            let mut added = setters.iter().chain(&frozen);
+            if let Some(n) = added.find(|n| info.fields.contains(*n) && !info.backed.contains(*n)) {
+                return Err(fail(format!(
+                    "`{n}` is a plain field in the parent class; declare its `set` or `frozen` there"
+                )));
+            }
+        }
         // The parent's methods and getters.
         let inherited: HashSet<String> = info
             .members
@@ -583,6 +598,7 @@ impl<'a> Parser<'a> {
         info.members.extend(defined.iter().cloned());
         info.members.extend(frozen.iter().cloned());
         info.frozen.extend(frozen.iter().cloned());
+        info.backed.extend(setters.iter().chain(&frozen).cloned());
         let ctor_only: HashSet<String> =
             params.iter().filter(|(_, l)| !*l).map(|(p, _)| p.name.clone()).collect();
         self.class = Some(ClassContext {
@@ -678,6 +694,7 @@ impl<'a> Parser<'a> {
         }
         let mut info = self.class.take().expect("set above").info;
         info.fields = stored;
+        let backed = info.backed.clone();
         self.classes.insert(format!("{}.{name}", self.project.module), info);
         let parent = parent.map(|p| match self.imported.get(&p) {
             Some((module, attr)) => format!("{module}.{attr}"),
@@ -692,6 +709,7 @@ impl<'a> Parser<'a> {
             init,
             init_scope,
             frozen,
+            backed,
             members,
         })))
     }
@@ -922,6 +940,10 @@ impl<'a> Parser<'a> {
     /// The statements that can also sit on one line after a `:`, including the
     /// line ending. Only `full` statements may take blocks and `.` lines.
     fn simple_statement(&mut self, full: bool) -> Result<Stmt, ParseError> {
+        if self.at("force") && self.force_follows() {
+            self.pos += 1;
+            return self.force(full);
+        }
         if self.eat("raise") {
             return Ok(Stmt::Raise(self.value(full)?));
         }
@@ -961,6 +983,83 @@ impl<'a> Parser<'a> {
             return self.assign(expr, span, full);
         }
         Ok(Stmt::Expr(self.finish_line(expr, full)?))
+    }
+
+    /// `force` is a soft keyword: a name must come next, and then an `=` on the
+    /// same line, before any `:`. So `force = 1`, `force(x)` and the trailing
+    /// block `force x: ...` stay ordinary code.
+    fn force_follows(&self) -> bool {
+        let Some(next) = self.tokens.get(self.pos + 1) else { return false };
+        let word = next.text(self.src);
+        if next.kind != TokenKind::Name || KEYWORDS.contains(&word) || self.infix.contains_key(word) {
+            return false;
+        }
+        let mut depth = 0i32;
+        for token in &self.tokens[self.pos + 1..] {
+            match token.text(self.src) {
+                "(" | "[" | "{" => depth += 1,
+                ")" | "]" | "}" => depth -= 1,
+                ":" if depth == 0 => return false,
+                op if depth == 0 && (op == "=" || COMPOUND.contains(&op)) => return true,
+                _ if depth == 0 && matches!(token.kind, TokenKind::Newline | TokenKind::Eof) => break,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// After `force`: an assignment straight to a field's storage, which skips
+    /// `frozen` and `set`.
+    fn force(&mut self, full: bool) -> Result<Stmt, ParseError> {
+        let span = self.peek().span;
+        let target = match self.expr()? {
+            Expr::Extension { base, name } => Expr::Member { base, name },
+            Expr::Name(n) if self.in_init() && self.class.as_ref().is_some_and(|c| c.info.fields.contains(&n)) => {
+                self_member(n)
+            }
+            other => other,
+        };
+        let Expr::Member { base, name } = target else {
+            let message = "`force` only writes to a field, like `force user.name = ...`".to_string();
+            return Err(ParseError { span, message });
+        };
+        let op = self.bump().text(self.src).to_string();
+        if op != "=" && !COMPOUND.contains(&op.as_str()) {
+            return Err(ParseError { span, message: "expected `=` after the field".to_string() });
+        }
+        let value = self.value(full)?;
+
+        // On `self`, the class says where the field lives.
+        if let (Expr::Name(b), Some(class)) = (&*base, &self.class) {
+            if b == "self" {
+                let info = &class.info;
+                let target = if info.backed.contains(&name) {
+                    Expr::Slot(name)
+                } else if info.members.contains(&name) && !info.fields.contains(&name) {
+                    let message = format!("`{name}` isn't a stored field, so there's nothing to force");
+                    return Err(ParseError { span, message });
+                } else {
+                    self_member(name)
+                };
+                return Ok(Stmt::Assign { target, op, value });
+            }
+        }
+
+        // Any other object could be anything, so decide when the code runs.
+        let mut args = vec![*base, Expr::Literal(format!("\"{name}\"")), value];
+        let in_place = match op.as_str() {
+            "+=" => Some("iadd"),
+            "-=" => Some("isub"),
+            "*=" => Some("imul"),
+            "/=" => Some("itruediv"),
+            "%=" => Some("imod"),
+            _ => None,
+        };
+        if let Some(function) = in_place {
+            args.push(Expr::Literal(format!("_force_ops.{function}")));
+        }
+        let callee = Box::new(Expr::Name("_force".to_string()));
+        Ok(Stmt::Force(Expr::Call { callee, args }))
     }
 
     /// The expression that ends a statement, plus its line ending.
@@ -1263,7 +1362,12 @@ impl<'a> Parser<'a> {
         let info = &mut self.class.as_mut().expect("a field is in a class").info;
         info.members.insert(name.clone());
         info.fields.insert(name.clone());
-        slot(&name)
+        // Storing directly means a `let` never runs the field's `set`.
+        if info.backed.contains(&name) {
+            slot(&name)
+        } else {
+            format!("self.{name}")
+        }
     }
 
     /// After `if`: the condition and body, then any `elif`s, then an optional `else`.
@@ -1449,6 +1553,9 @@ impl<'a> Parser<'a> {
         }
         if PYTHON_ONLY.contains(&text) {
             return Err(self.error(&format!("`{text}` is reserved by Python")));
+        }
+        if text.starts_with("_f_") || text.starts_with("_force") {
+            return Err(self.error("names starting with `_f_` or `_force` are reserved"));
         }
         self.pos += 1;
         Ok(text.to_string())
@@ -1671,6 +1778,6 @@ fn self_member(name: String) -> Expr {
 }
 
 pub(crate) fn slot(name: &str) -> String {
-    format!("vars(self)[\"{name}\"]")
+    format!("self._f_{name}")
 }
 

@@ -42,6 +42,6 @@ pub enum Expr {
     //lambda block
     Block(Box<Block>),
 
-    /// A field's storage, `vars(self)["x"]`, which skips `set` and `freeze`. Ty Claudio xx
+    /// A field's storage, `self._f_x`, which skips `set` and `freeze`. Ty Claudio xx
     Slot(String),
 }

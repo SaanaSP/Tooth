@@ -224,8 +224,21 @@ pub fn emit_module(module: &Module) -> String {
         emit_stmt(stmt, 0, &mut out, Sink::Discard);
         prev_was_fn = is_fn;
     }
+    // Names starting `_force` are reserved, so only a `force` can have written this.
+    if out.contains("_force(") {
+        let import = if out.contains("_force_ops.") { "import operator as _force_ops\n\n\n" } else { "" };
+        out = format!("{import}{FORCE_HELPER}\n\n{out}");
+    }
     out
 }
+
+/// Write to `_f_name` if the object has it, and to `name` otherwise.
+const FORCE_HELPER: &str = r#"def _force(obj, name, value, op=None):
+    if op:
+        value = op(getattr(obj, name), value)
+    storage = "_f_" + name
+    setattr(obj, storage if hasattr(obj, storage) else name, value)
+"#;
 
 /// The shared dispatchers. A type without the extension uses its own attribute.
 pub fn emit_extensions(names: &BTreeSet<&str>) -> String {
@@ -324,7 +337,8 @@ fn emit_stmt(stmt: &Stmt, depth: usize, out: &mut String, sink: Sink) {
         Stmt::Expr(expr)
         | Stmt::Let { value: expr, .. }
         | Stmt::Return(Some(expr))
-        | Stmt::Raise(expr) => {
+        | Stmt::Raise(expr)
+        | Stmt::Force(expr) => {
             emit_blocks(expr, depth, out)
         }
         Stmt::Assign { target, value, .. } => {
@@ -341,6 +355,10 @@ fn emit_stmt(stmt: &Stmt, depth: usize, out: &mut String, sink: Sink) {
                 Sink::Return => out.push_str(&format!("{pad}return {code}\n")),
                 Sink::Assign(name) => out.push_str(&format!("{pad}{name} = {code}\n")),
             }
+        }
+        // Never a value, so a `set` block or `if` branch can't pick it up by accident.
+        Stmt::Force(call) => {
+            out.push_str(&format!("{pad}{}\n", emit(call, crate::parser::parser::RANGE)));
         }
         // An `if` in last position passes the sink down into its branches.
         Stmt::If(chain) => emit_chain(chain, depth, out, sink),
@@ -438,7 +456,12 @@ fn emit_class(class: &Class, depth: usize, out: &mut String) {
         }
         for (Param { name, .. }, is_let) in &class.params {
             if *is_let {
-                code.push_str(&format!("{inner}    {} = {name}\n", crate::parser::parser::slot(name)));
+                let target = if class.backed.contains(name) {
+                    crate::parser::parser::slot(name)
+                } else {
+                    format!("self.{name}")
+                };
+                code.push_str(&format!("{inner}    {target} = {name}\n"));
             }
         }
         out.push_str(&format!("{inner}def __init__({}):\n", params.join(", ")));
