@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use crate::lexer::Lexer;
 use crate::parser::{
-    emit_extensions, emit_module, Expr, Module, ParseError, Parser, Project, Stmt, KEYWORDS,
+    emit_extensions, emit_module, level_power, Expr, Module, ParseError, Parser, Project, Stmt, KEYWORDS,
 };
 use crate::token::{Span, Token, TokenKind}; // adjust if `Span` lives elsewhere
 
@@ -29,6 +29,8 @@ struct Item {
     name: String,
     parent: Option<String>,
     infix: Option<u8>,
+    /// Infix methods this item declares, with their levels.
+    operators: Vec<(String, u8)>,
     start: usize,
     end: usize,
 }
@@ -137,6 +139,7 @@ fn scan(src: &str, tokens: &[Token]) -> Result<(Option<String>, Vec<Item>), (Spa
         let mut keyword = word(start).to_string();
         let mut name = word(start + 1).to_string();
         let (mut parent, mut infix) = (None, None);
+        let mut operators = Vec::new();
         match keyword.as_str() {
             "module" => {
                 if n != 0 {
@@ -154,27 +157,53 @@ fn scan(src: &str, tokens: &[Token]) -> Result<(Option<String>, Vec<Item>), (Spa
             }
             "import" | "fn" | "let" => {}
             "infix" => {
-                // Levels match `infix_decl`; the numbers are the parser's binding powers.
-                let level = if word(start + 1) == "(" { word(start + 2) } else { "compare" };
-                infix = Some(match level {
-                    "sum" => 60,
-                    "product" => 70,
-                    _ => 50,
-                });
-                let skip = if word(start + 1) == "(" { 3 } else { 0 };
-                name = word(start + skip + 2).to_string();
+                let (bp, at) = infix_header(word, start);
+                name = word(at).to_string();
+                if word(at + 1) == "." {
+                    keyword = "extension".to_string();
+                    operators.push((word(at + 2).to_string(), bp));
+                    name = format!("{name}.{}", word(at + 2));
+                } else {
+                    infix = Some(bp);
+                }
             }
             "class" | "instance" => {
                 parent = (start + 2..end)
                     .take_while(|&i| tokens[i].kind != TokenKind::Newline)
                     .find(|&i| word(i) == "from" && (i == start + 2 || word(i - 1) == ")"))
                     .map(|i| word(i + 1).to_string());
+                // `infix fn` lines directly in the class body.
+                let mut depth = 0;
+                for i in start..end {
+                    match tokens[i].kind {
+                        TokenKind::Indent => depth += 1,
+                        TokenKind::Dedent => depth -= 1,
+                        TokenKind::Newline => {}
+                        _ if depth == 1
+                            && word(i) == "infix"
+                            && matches!(tokens[i - 1].kind, TokenKind::Newline | TokenKind::Indent | TokenKind::Dedent) =>
+                            {
+                                let (bp, at) = infix_header(word, i);
+                                operators.push((word(at).to_string(), bp));
+                            }
+                        _ => {}
+                    }
+                }
             }
             _ => return Err((tokens[start].span, format!("only imports, constants, functions, classes and instances go at the top level, not `{keyword}`"))),
         }
-        items.push(Item { keyword, name, parent, infix, start, end });
+        items.push(Item { keyword, name, parent, infix, operators, start, end });
     }
     Ok((module, items))
+}
+
+/// For the `infix` at token `i`: its binding power, and where the name is.
+fn infix_header<'a>(word: impl Fn(usize) -> &'a str, i: usize) -> (u8, usize) {
+    if word(i + 1) == "(" {
+        (level_power(word(i + 2)), i + 5)
+    } else {
+        (level_power("compare"), i + 2)
+    }
 }
 
 /// `entry:` from build.yaml, as (module, function).
@@ -338,6 +367,12 @@ pub fn compile(root: &Path, unsaved: &HashMap<PathBuf, String>) -> Result<BTreeM
         }
         let names = project.modules.entry(file.module.clone()).or_default();
         for item in &file.items {
+            for (op, bp) in &item.operators {
+                let operators = project.operators.entry(file.module.clone()).or_default();
+                if operators.insert(op.clone(), *bp).is_some_and(|old| old != *bp) {
+                    return Err(fail(file, format!("infix method `{op}` has two different levels in this module")));
+                }
+            }
             if item.keyword == "import" {
                 continue;
             }
@@ -375,6 +410,15 @@ pub fn compile(root: &Path, unsaved: &HashMap<PathBuf, String>) -> Result<BTreeM
                 error.other = first;
                 return Err(error);
             }
+        }
+    }
+
+    // `a name b` can't mean both `name(a, b)` and `a.name(b)`.
+    for file in &files {
+        let names = &project.modules[&file.module];
+        let mut operators = project.operators.get(&file.module).into_iter().flatten();
+        if let Some((op, _)) = operators.find(|(op, _)| names.get(*op).is_some_and(Option::is_some)) {
+            return Err(fail(file, format!("`{op}` is both an infix function and an infix method")));
         }
     }
 

@@ -112,6 +112,8 @@ pub(crate) struct Project {
     pub(crate) packages: HashSet<String>,
     /// Module path to the extension method names it defines.
     pub(crate) extensions: HashMap<String, HashSet<String>>,
+    /// Module path to its infix methods (in classes or extensions) and their levels.
+    pub(crate) operators: HashMap<String, HashMap<String, u8>>,
     /// Full names of every `instance`: objects, so not usable as types.
     pub(crate) instances: HashSet<String>,
     /// The folder of the file being parsed, and its module.
@@ -186,6 +188,9 @@ pub struct Parser<'a> {
     infix: HashMap<String, u8>,
     //Add pre and post
 
+    /// Infix methods visible to this file: `a name b` is `a.name(b)`.
+    method_infix: HashMap<String, u8>,
+
     /// Names declared by `let`, parameters and loop variables: one set for the
     /// module and one per function. Blocks inside a function share its set, so a
     /// `let` in an `if` or `for` is still there afterwards.
@@ -212,6 +217,15 @@ pub struct Parser<'a> {
     predeclared: HashSet<String>,
     /// Extension names from this module and the modules this file imports.
     pub(crate) extensions: HashSet<String>,
+}
+
+/// The binding power of an `infix (level)`. No level means `compare`.
+pub(crate) fn level_power(level: &str) -> u8 {
+    match level {
+        "sum" => SUM,
+        "product" => PRODUCT,
+        _ => COMPARE,
+    }
 }
 
 pub(crate) fn binding_power(op: &str) -> Option<u8> {
@@ -241,6 +255,7 @@ impl<'a> Parser<'a> {
             loops: 0,
             in_fn: false,
             infix: HashMap::new(),
+            method_infix: HashMap::new(),
             scopes: vec![HashSet::new()],
             loop_locals: vec![HashSet::new()],
             frames: Vec::new(),
@@ -530,6 +545,16 @@ impl<'a> Parser<'a> {
                     continue;
                 }
                 let word = |j: usize| self.tokens.get(j).map_or("", |t| t.text(self.src));
+                // `infix (sum) fn name` declares the method `name`, like `fn name`.
+                let (mut i, mut level) = (i, None);
+                if word(i) == "infix" {
+                    let bracketed = word(i + 1) == "(";
+                    level = Some(level_power(if bracketed { word(i + 2) } else { "compare" }));
+                    i += if bracketed { 4 } else { 1 };
+                }
+                if let Some(bp) = level {
+                    self.method_infix.insert(word(i + 1).to_string(), bp);
+                }
                 match word(i) {
                     "init" => {
                         if init_at.replace(i).is_some() {
@@ -659,6 +684,8 @@ impl<'a> Parser<'a> {
                     break;
                 } else if self.eat("fn") {
                     members.push(Member::Method(self.function(None)?));
+                } else if self.eat("infix") {
+                    members.push(Member::Method(self.infix_decl()?));
                 } else if self.eat("get") {
                     let name = self.name()?;
                     let (body, scope) = self.body_scope(HashSet::new(), Frame::default())?;
@@ -728,6 +755,9 @@ impl<'a> Parser<'a> {
         if let Some(methods) = self.project.extensions.get(&self.project.module) {
             self.extensions.extend(methods.iter().cloned());
         }
+        if let Some(operators) = self.project.operators.get(&self.project.module) {
+            self.method_infix.extend(operators.clone());
+        }
         for (name, infix) in names {
             if let Some(bp) = infix {
                 self.infix.insert(name.clone(), bp);
@@ -767,7 +797,7 @@ impl<'a> Parser<'a> {
     fn statement(&mut self) -> Result<Stmt, ParseError> {
         if self.eat("fn") {
             if self.dot_at(1) {
-                return self.extension();
+                return self.extension(None);
             }
             return self.function(None);
         }
@@ -807,7 +837,8 @@ impl<'a> Parser<'a> {
     }
 
     /// After `fn`: `type.method(params) -> ret`, then the body.
-    fn extension(&mut self) -> Result<Stmt, ParseError> {
+    /// `infix` is the binding power when this was declared with `infix fn`.
+    fn extension(&mut self, infix: Option<u8>) -> Result<Stmt, ParseError> {
         let span = self.peek().span;
         let ty = self.type_name()?;
         self.expect(".")?;
@@ -816,6 +847,10 @@ impl<'a> Parser<'a> {
         let mut params = if self.eat("(") { self.params()? } else { Vec::new() };
         if params.iter().any(|p| p.name == "self") {
             return Err(ParseError { span, message: "`self` is added for you".to_string() });
+        }
+        if infix.is_some() && params.len() != 1 {
+            let message = "an infix extension takes exactly one parameter".to_string();
+            return Err(ParseError { span, message });
         }
         // No check on `self`: the dispatcher already picked this by its type.
         params.insert(0, Param { name: "self".to_string(), ty: None, default: None });
@@ -889,11 +924,24 @@ impl<'a> Parser<'a> {
             if let Some(methods) = self.project.extensions.get(target) {
                 self.extensions.extend(methods.iter().cloned());
             }
+            if let Some(operators) = self.project.operators.get(target) {
+                for (op, &bp) in operators {
+                    if self.infix.contains_key(op) {
+                        return Err(fail(format!("`{op}` is both an infix function and an infix method here")));
+                    }
+                    if self.method_infix.insert(op.clone(), bp).is_some_and(|old| old != bp) {
+                        return Err(fail(format!("infix method `{op}` has two different levels here")));
+                    }
+                }
+            }
             if !is_module {
                 let Some(infix) = names.get(&last) else {
                     return Err(fail(format!("`{head}` has no `{last}`")));
                 };
                 if let Some(bp) = *infix {
+                    if self.method_infix.contains_key(&name) {
+                        return Err(fail(format!("`{name}` is already an infix method; use `as`")));
+                    }
                     self.infix.insert(name.clone(), bp);
                 }
             }
@@ -985,13 +1033,18 @@ impl<'a> Parser<'a> {
         Ok(Stmt::Expr(self.finish_line(expr, full)?))
     }
 
+    /// Is `word` a user-declared infix function or method?
+    fn is_infix(&self, word: &str) -> bool {
+        self.infix.contains_key(word) || self.method_infix.contains_key(word)
+    }
+
     /// `force` is a soft keyword: a name must come next, and then an `=` on the
     /// same line, before any `:`. So `force = 1`, `force(x)` and the trailing
     /// block `force x: ...` stay ordinary code.
     fn force_follows(&self) -> bool {
         let Some(next) = self.tokens.get(self.pos + 1) else { return false };
         let word = next.text(self.src);
-        if next.kind != TokenKind::Name || KEYWORDS.contains(&word) || self.infix.contains_key(word) {
+        if next.kind != TokenKind::Name || KEYWORDS.contains(&word) || self.is_infix(word) {
             return false;
         }
         let mut depth = 0i32;
@@ -1172,6 +1225,12 @@ impl<'a> Parser<'a> {
             self.expect(")")?;
         }
         self.expect("fn")?;
+        if self.dot_at(1) {
+            if self.in_fn {
+                return Err(self.error("extension functions go at the top level"));
+            }
+            return self.extension(Some(bp));
+        }
         self.function(Some(bp))
     }
 
@@ -1189,11 +1248,22 @@ impl<'a> Parser<'a> {
         let params = if self.eat("(") { self.params()? } else { Vec::new() };
         let ret = if self.eat("->") { Some(self.type_name()?) } else { None };
         if let Some(bp) = infix {
-            if params.len() != 2 {
-                return Err(self.error("an infix function takes exactly two parameters"));
+            if self.class.is_some() && !self.in_fn {
+                // The class lookahead already registered it.
+                if params.len() != 1 {
+                    return Err(self.error("an infix method takes exactly one parameter"));
+                }
+            } else {
+                if params.len() != 2 {
+                    return Err(self.error("an infix function takes exactly two parameters"));
+                }
+                if self.method_infix.contains_key(&name) {
+                    let message = format!("`{name}` is already an infix method");
+                    return Err(ParseError { span, message });
+                }
+                // Register before parsing the body, so the function can use itself infix.
+                self.infix.insert(name.clone(), bp);
             }
-            // Register before parsing the body, so the function can use itself infix.
-            self.infix.insert(name.clone(), bp);
         }
         // The function's own scope starts with its parameters.
         let names = params.iter().map(|p| p.name.clone()).collect();
@@ -1618,7 +1688,8 @@ impl<'a> Parser<'a> {
             }
             let op = self.peek().text(self.src);
             // Built-in operators first, then user-declared infix functions.
-            let Some(bp) = binding_power(op).or_else(|| self.infix.get(op).copied()) else {
+            let user = || self.infix.get(op).or_else(|| self.method_infix.get(op)).copied();
+            let Some(bp) = binding_power(op).or_else(user) else {
                 break;
             };
             if bp < min {
@@ -1643,6 +1714,15 @@ impl<'a> Parser<'a> {
                     lhs: Box::new(lhs),
                     rhs: Box::new(rhs),
                 }
+            } else if self.method_infix.contains_key(op) {
+                // `a dot b` is `a.dot(b)`, going through the dispatcher for extensions.
+                let (base, name) = (Box::new(lhs), op.to_string());
+                let callee = if self.extensions.contains(&name) {
+                    Expr::Extension { base, name }
+                } else {
+                    Expr::Member { base, name }
+                };
+                Expr::Call { callee: Box::new(callee), args: vec![rhs] }
             } else {
                 // `a divides b` is just `divides(a, b)`; nothing later needs to know.
                 Expr::Call {
@@ -1670,7 +1750,7 @@ impl<'a> Parser<'a> {
         };
         // `x |> f + 1` could be read two ways, so ask for parentheses.
         let next = self.peek().text(self.src);
-        if binding_power(next).is_some() || self.infix.contains_key(next) {
+        if binding_power(next).is_some() || self.is_infix(next) {
             return Err(self.error(&format!("put the pipeline in parentheses to use `{next}` on its result")));
         }
         Ok(call)
