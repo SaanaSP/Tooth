@@ -27,6 +27,9 @@ pub enum Expr {
     //add dict/map
     List(Vec<Expr>),
 
+    /// `[key: value]`, or `[:]` when empty.
+    Dict(Vec<(Expr, Expr)>),
+
     //[a..b] for slice
     Index { base: Box<Expr>, index: Box<Expr> },
 

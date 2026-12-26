@@ -232,6 +232,7 @@ fn constant(expr: &Expr, names: &HashSet<String>, modules: &HashSet<String>, use
         Expr::Binary { lhs, rhs, .. } => ok(lhs) && ok(rhs),
         Expr::Range { start, end, .. } => ok(start) && ok(end),
         Expr::List(items) => items.iter().all(ok),
+        Expr::Dict(pairs) => pairs.iter().all(|(k, v)| ok(k) && ok(v)),
         Expr::Index { base, index } => ok(base) && ok(index),
         // `math.pi`, or an imported constant.
         Expr::Member { base, .. } => matches!(&**base, Expr::Name(m) if modules.contains(m)),

@@ -1580,13 +1580,35 @@ impl<'a> Parser<'a> {
             return Ok(Expr::Unary { op: "not".to_string(), operand });
         }
         if self.eat("[") {
-            let mut items = Vec::new();
+            // `[:]` is the empty dict.
+            if self.eat(":") {
+                self.expect("]")?;
+                return Ok(Expr::Dict(Vec::new()));
+            }
+            if self.eat("]") {
+                return Ok(Expr::List(Vec::new()));
+            }
+            let first = self.expr()?;
+            if self.eat(":") {
+                let mut pairs = vec![(first, self.expr()?)];
+                while !self.eat("]") {
+                    self.expect(",")?;
+                    if self.eat("]") {
+                        break;
+                    }
+                    let key = self.expr()?;
+                    self.expect(":")?;
+                    pairs.push((key, self.expr()?));
+                }
+                return Ok(Expr::Dict(pairs));
+            }
+            let mut items = vec![first];
             while !self.eat("]") {
-                items.push(self.expr()?);
-                if !self.eat(",") {
-                    self.expect("]")?;
+                self.expect(",")?;
+                if self.eat("]") {
                     break;
                 }
+                items.push(self.expr()?);
             }
             return Ok(Expr::List(items));
         }

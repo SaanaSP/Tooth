@@ -44,6 +44,11 @@ pub fn emit(expr: &Expr, min: u8) -> String {
             let items: Vec<String> = items.iter().map(|i| emit(i, crate::parser::parser::RANGE)).collect();
             (format!("[{}]", items.join(", ")), crate::parser::parser::ATOM)
         }
+        Expr::Dict(pairs) => {
+            let level = crate::parser::parser::RANGE;
+            let pairs: Vec<String> = pairs.iter().map(|(k, v)| format!("{}: {}", emit(k, level), emit(v, level))).collect();
+            (format!("{{{}}}", pairs.join(", ")), crate::parser::parser::ATOM)
+        }
         Expr::Index { base, index } => {
             // A range inside brackets is a slice: `xs[1..3]` is `xs[1:3]`.
             let inside = match &**index {
@@ -86,6 +91,10 @@ fn emit_blocks(expr: &Expr, depth: usize, out: &mut String) {
             args.iter().for_each(walk);
         }
         Expr::List(items) => items.iter().for_each(walk),
+        Expr::Dict(pairs) => pairs.iter().for_each(|(k, v)| {
+            walk(k);
+            walk(v);
+        }),
         Expr::Index { base, index } => {
             walk(base);
             walk(index);
