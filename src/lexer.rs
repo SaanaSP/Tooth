@@ -33,6 +33,10 @@ impl<'a> Lexer<'a> {
         }
 
         self.eat_while(|b| b.is_ascii_whitespace() && b != b'\n');
+        // A comment after code. Its newline still ends the line as usual.
+        if self.at_comment() {
+            self.skip_comment();
+        }
         let start = self.pos;
 
         let Some(b) = self.bump() else {
@@ -63,6 +67,10 @@ impl<'a> Lexer<'a> {
             self.eat_while(|b| b == b' ' || b == b'\t');
             let width = self.pos - start;
             self.eat_while(|b| b == b'\r');
+            // A line with only a comment counts as blank, whatever its indentation.
+            if self.at_comment() {
+                self.skip_comment();
+            }
 
             match self.peek() {
                 Some(b'\n') => self.pos += 1, // blank line: no tokens
@@ -157,6 +165,18 @@ impl<'a> Lexer<'a> {
         TokenKind::Unknown
     }
 
+    // --- comments ---
+
+    /// `//` starts a comment that runs to the end of the line.
+    fn at_comment(&self) -> bool {
+        self.src.as_bytes()[self.pos..].starts_with(b"//")
+    }
+
+    /// Stops before the newline.
+    fn skip_comment(&mut self) {
+        self.eat_while(|b| b != b'\n');
+    }
+
     // --- helpers ---
 
     fn peek(&self) -> Option<u8> {
@@ -183,7 +203,10 @@ impl<'a> Lexer<'a> {
     }
 
     fn operator(&mut self) -> TokenKind {
-        self.eat_while(is_op_char);
+        // Stop before `//`, so in `x =// note` the operator is just `=`.
+        while !self.at_comment() && self.peek().is_some_and(is_op_char) {
+            self.pos += 1;
+        }
         TokenKind::Operator
     }
 
